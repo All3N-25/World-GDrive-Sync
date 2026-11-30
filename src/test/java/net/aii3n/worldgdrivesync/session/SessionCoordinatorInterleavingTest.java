@@ -46,6 +46,10 @@ import java.util.stream.Stream;
  * frozen or failed a Heartbeat since the last Heartbeat that went through. A game out of contact
  * can't know a friend Took Over, so it doesn't count.
  *
+ * <h2>Settling on a full Drive</h2>
+ * A Drive that is full when a run ends stays full while everyone restarts their game once, so a Lock
+ * that is only released by uploading again shows up (invariant 6). Then room is made.
+ *
  * <h2>The accepted gap</h2>
  * An upload (or restore) checks the Lock, then writes. A Takeover can land in between only if the
  * Host's game froze for longer than the stale timeout right there; the write then still lands. This
@@ -104,6 +108,8 @@ class SessionCoordinatorInterleavingTest {
 		/** Goes up each time a friend Takes Over this player's Lock. */
 		int takenOver;
 		int markers;
+		/** The Revision a lost-answer upload of this player's became, until they have nothing unsaved; else 0. */
+		int unansweredRevision;
 
 		Sim(Player player, Path sharedsaves) {
 			this.player = player;
@@ -136,6 +142,7 @@ class SessionCoordinatorInterleavingTest {
 		boolean downloadsFail;
 		boolean connectionDown;
 		boolean backupDeletesFail;
+		boolean driveFull;
 		/** Revisions restored while the restoring game froze: the accepted gap, exempt from invariant 5. */
 		final Set<Integer> restoredDuringFreeze = new LinkedHashSet<>();
 		/** In the final settling phase, where nothing interleaves. */
@@ -165,6 +172,7 @@ class SessionCoordinatorInterleavingTest {
 			Files.writeString(original.resolve(PROGRESS), "");
 			worldId = sims.getFirst().game.share(original, "Survival", ProgressListener.NONE).id();
 			log("%s shares the world", sims.getFirst().name());
+			cloud.afterEachLostAnswer(this::answerLost);
 
 			for (int i = 0; i < ACTIONS; i++) {
 				if (random.nextInt(4) == 0) scheduleInterleaving();
@@ -281,7 +289,7 @@ class SessionCoordinatorInterleavingTest {
 		}
 
 		void toggleFailure() {
-			switch (random.nextInt(5)) {
+			switch (random.nextInt(7)) {
 				case 0 -> {
 					uploadsFail = !uploadsFail;
 					if (uploadsFail) cloud.failUploads();
@@ -301,11 +309,30 @@ class SessionCoordinatorInterleavingTest {
 					else cloud.backupDeletesWork();
 					log("deleting old Backups %s", backupDeletesFail ? "starts failing" : "works again");
 				}
+				case 4 -> setDriveFull(!driveFull);
+				case 5 -> {
+					cloud.storeNextLockTwice();
+					log("the next new Lock will be stored twice");
+				}
 				default -> {
 					cloud.dropConnectionAfterNextReplace();
 					log("the next upload's answer will be lost");
 				}
 			}
+		}
+
+		void setDriveFull(boolean full) {
+			driveFull = full;
+			if (full) cloud.setFreeSpace(0);
+			else cloud.unlimitedSpace();
+			log(full ? "the Drive fills up" : "the Drive has room again");
+		}
+
+		/** The upload being answered is often the very one that filled the Drive. */
+		void answerLost() {
+			Sim uploader = acting.peek();
+			if (uploader != null) uploader.unansweredRevision = cloud.metadata(worldId).revision();
+			if (!settling && random.nextBoolean()) setDriveFull(true);
 		}
 
 		void setConnection(boolean down) {
@@ -447,6 +474,7 @@ class SessionCoordinatorInterleavingTest {
 				acting.pop();
 			}
 			if (outcome != null) log("%s %s: %s", sim.name(), what, outcome);
+			if (!hasUnsavedProgress(sim)) sim.unansweredRevision = 0;
 			if (heldBefore && !holdsLock(sim) && sim.takenOver == takenOverBefore) checkReleaseKeepsProgressSafe(sim, what);
 			return result;
 		}
@@ -548,7 +576,8 @@ class SessionCoordinatorInterleavingTest {
 		/**
 		 * The connection comes back, every game is closed and started again (retrying its Pending
 		 * Uploads), and anyone still holding unsaved progress plays again, until everything settles.
-		 * Then all progress must be in a Current Save or an Unmerged Backup.
+		 * Then all progress must be in a Current Save or an Unmerged Backup. A full Drive stays full
+		 * for the first restart (see the class comment).
 		 */
 		void settle() throws IOException {
 			settling = true;
@@ -562,6 +591,8 @@ class SessionCoordinatorInterleavingTest {
 				if (sim.frozen) unfreeze(sim);
 				if (sim.inWorld) quit(sim);
 			}
+			restartAndCheckStoredUploadsReleaseTheirLocks();
+			if (driveFull) setDriveFull(false);
 			for (int round = 0; round < 4 && sims.stream().anyMatch(this::hasUnsavedProgress); round++) {
 				passTime((int) SETTINGS.staleTimeout().toMinutes() + 1);
 				for (Sim sim : sims) {
@@ -580,6 +611,31 @@ class SessionCoordinatorInterleavingTest {
 			for (Sim sim : sims) {
 				if (hasUnsavedProgress(sim)) fail(3, sim.name() + "'s unsaved progress was never uploaded or kept as an Unmerged Backup");
 			}
+		}
+
+		/**
+		 * 6. A player whose progress is already the Current Save, from an upload whose answer was lost,
+		 * holds no Lock once their game has started again with a working connection, however full the
+		 * Drive is.
+		 */
+		void restartAndCheckStoredUploadsReleaseTheirLocks() {
+			List<Sim> stored = sims.stream().filter(this::unansweredUploadHoldsAllTheirProgress).toList();
+			passTime((int) SETTINGS.staleTimeout().toMinutes() + 1);
+			for (Sim sim : sims) {
+				crash(sim);
+				relaunch(sim);
+			}
+			for (Sim sim : stored) {
+				if (holdsLock(sim)) fail(6, sim.name() + "'s progress is the Current Save, but they still hold a Lock");
+			}
+			checkInvariants();
+		}
+
+		boolean unansweredUploadHoldsAllTheirProgress(Sim sim) {
+			List<InMemoryCloudStore.CurrentSave> history = cloud.currentSaveHistory(worldId);
+			InMemoryCloudStore.CurrentSave current = history.getLast();
+			return hasUnsavedProgress(sim) && current.revision() == sim.unansweredRevision
+					&& markers(current.entries()).equals(localMarkers(sim));
 		}
 
 		// --- Observing ---
