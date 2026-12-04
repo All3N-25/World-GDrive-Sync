@@ -68,6 +68,8 @@ final class InMemoryCloudStore implements CloudStore {
 
 	private Runnable afterChunkReceived = () -> {
 	};
+	private Runnable afterAnswerLost = () -> {
+	};
 
 	private static final class Folder {
 		final String name;
@@ -166,6 +168,7 @@ final class InMemoryCloudStore implements CloudStore {
 		recordCurrentSave(folder, Change.REPLACED);
 		if (dropConnectionAfterNextReplace) {
 			dropConnectionAfterNextReplace = false;
+			afterAnswerLost.run();
 			throw new IOException("Connection dropped before the answer arrived (simulated)");
 		}
 		return backup;
@@ -307,6 +310,16 @@ final class InMemoryCloudStore implements CloudStore {
 	/** The account has a storage limit with this much of it left, however much is stored here. */
 	synchronized void setFreeSpace(long bytes) {
 		quota = new StorageQuota(OptionalLong.of(bytes), 0);
+	}
+
+	/** The account's storage is unlimited again, as it starts out. */
+	synchronized void unlimitedSpace() {
+		quota = new StorageQuota(OptionalLong.empty(), 0);
+	}
+
+	/** Runs {@code watcher} when a replacement has been stored but its answer is about to be lost. */
+	synchronized void afterEachLostAnswer(Runnable watcher) {
+		afterAnswerLost = watcher;
 	}
 
 	/** From now on reading the storage quota fails, like a dropped connection. */
