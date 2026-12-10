@@ -308,7 +308,7 @@ public class SharedWorldsScreen extends Screen {
 			}
 
 			@Override
-			public void extractContent(GuiGraphicsExtractor graphics, int mouseX, int mouseY, boolean hovered, float a) {
+			public void extractContent(GuiGraphicsExtractor graphics, boolean hovered) {
 				int x = getContentX() + 3;
 				int y = getContentY() + 1;
 				graphics.text(minecraft.font, world.name(), x, y, CommonColors.WHITE, false);

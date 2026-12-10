@@ -102,8 +102,8 @@ public abstract class CoordinatorProgressScreen<T> extends Screen implements Pro
 	}
 
 	@Override
-	public void extractRenderState(GuiGraphicsExtractor graphics, int mouseX, int mouseY, float a) {
-		super.extractRenderState(graphics, mouseX, mouseY, a);
+	public void extractRenderState(GuiGraphicsExtractor graphics) {
+		super.extractRenderState(graphics);
 		graphics.centeredText(font, title, width / 2, height / 2 - 40, CommonColors.WHITE);
 		if (error != null) return;
 

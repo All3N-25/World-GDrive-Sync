@@ -1,24 +1,34 @@
-# Minecraft 26.3 integration notes
+# Minecraft 26.4 integration notes
 
-What the decompiled 26.3 sources say that memory of 1.21.x gets wrong. The mod uses Mojang names directly (26.x is unobfuscated). Check a class against the sources before using it: `./gradlew genSources` writes them under `.gradle/loom-cache/minecraftMaven/net/minecraft/minecraft-{common,clientOnly}-*/26.3/*-sources.jar`.
+What the decompiled 26.4 sources say that memory of 1.21.x gets wrong (and what 26.4 changed from 26.3). The mod uses Mojang names directly (26.x is unobfuscated). Check a class against the sources before using it: `./gradlew genSources` writes them under `.gradle/loom-cache/minecraftMaven/net/minecraft/minecraft-{common,clientOnly}-*/26.4/*-sources.jar`.
 
 ## Renamed or removed APIs
 
-| 1.21.x | 26.3 |
+| 1.21.x / 26.3 | 26.4 |
 |---|---|
 | `minecraft.setScreen(s)` / `minecraft.screen` | `minecraft.gui.setScreen(s)` / `minecraft.gui.screen()` |
-| `render(GuiGraphics, …)` | `extractRenderState(GuiGraphicsExtractor, int mouseX, int mouseY, float a)` |
-| `renderBackground(…)` | `extractBackground(GuiGraphicsExtractor, …)` |
+| `render(GuiGraphics, …)` / 26.3 `extractRenderState(GuiGraphicsExtractor, int mouseX, int mouseY, float a)` | `extractRenderState(GuiGraphicsExtractor)` (read cursor via `graphics.mouseX()` / `graphics.mouseY()`) |
+| `renderBackground(…)` / 26.3 `extractBackground(GuiGraphicsExtractor, …)` | `extractBackground(GuiGraphicsExtractor)` |
 | `GuiGraphics.drawString` / `drawCenteredString` | `GuiGraphicsExtractor.text(…)` / `centeredText(…)`, `fill(x0, y0, x1, y1, argb)` |
-| `ObjectSelectionList.Entry.render(…)` | `Entry.extractContent(GuiGraphicsExtractor, mouseX, mouseY, hovered, a)`, geometry from `getContentX()/Y()/Width()/Height()` |
+| `ObjectSelectionList.Entry.render(…)` / 26.3 `extractContent(GuiGraphicsExtractor, mouseX, mouseY, hovered, a)` | `Entry.extractContent(GuiGraphicsExtractor, boolean hovered)`, geometry from `getContentX()/Y()/Width()/Height()` |
 | Fabric `Screens.getButtons(screen)` | `Screens.getWidgets(screen)` |
-| Fabric `ScreenEvents.beforeRender/afterRender` | `ScreenEvents.beforeExtract/afterExtract` |
+| Fabric `ScreenEvents.beforeRender/afterRender` / 26.3 `beforeExtract/afterExtract(..., mouseX, mouseY, tickDelta)` | `ScreenEvents.beforeExtract/afterExtract` with `(Screen, GuiGraphicsExtractor)` |
 | `Util.getPlatform().openUri(uri)` | removed: `com.mojang.blaze3d.Blaze3D.openUri(URI)` (client only) |
-| `EditBox.setFilter` | removed: validate in the responder |
+| `EditBox.setFilter` | removed: validate in `setResponder(Consumer<String>)` |
 | key/mouse handlers taking ints | `keyPressed(KeyEvent)`, `mouseClicked(MouseButtonEvent, boolean doubleClick)` |
 | `ResourceLocation` | `net.minecraft.resources.Identifier` |
 
 `Screen.screenExecutor` runs a task on the client thread only while that screen is still showing, so it's the safe way to post an async result back to a screen.
+
+## Verified 26.4 signatures (NBT, world storage, UI)
+
+- **`NbtIo`**:
+  - `readCompressed(Path file, NbtAccounter accounter)` / `readCompressed(InputStream in, NbtAccounter accounter)` (e.g. `NbtAccounter.unlimitedHeap()` or `NbtAccounter.defaultQuota()`).
+  - `writeCompressed(CompoundTag tag, Path file)` / `writeCompressed(CompoundTag tag, OutputStream out)`.
+- **`CompoundTag`**: `Optional<CompoundTag> getCompound(String name)` (and `CompoundTag getCompoundOrEmpty(String name)`), `void putString(String name, String value)`.
+- **`LevelStorageSource`**: `Path getBaseDir()`, `Path getLevelPath(String levelId)`, `static LevelStorageSource createDefault(Path path)`.
+- **`SelectWorldScreen`**: `public SelectWorldScreen(Screen lastScreen)` (reads `minecraft.getLevelSource()`).
+- **`EditBox`**: constructors `(Font, Component)`, `(Font, int width, int height, Component)`, `(Font, int x, int y, int width, int height, Component)`, `(Font, int x, int y, int width, int height, @Nullable EditBox oldBox, Component)`; methods `setResponder(Consumer<String>)`, `setValue(String)`, `getValue()`, `setMaxLength(int)`, `setHint(Component)`.
 
 ## World lifecycle gotchas
 
