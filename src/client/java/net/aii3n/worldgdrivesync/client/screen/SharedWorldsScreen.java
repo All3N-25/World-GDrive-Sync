@@ -148,7 +148,6 @@ public class SharedWorldsScreen extends Screen {
 		updatePlayButton();
 		updateBackupsButton();
 		updateCopyButton();
-		updateCopyButton();
 
 		layout.arrangeElements();
 		layout.visitWidgets(this::addRenderableWidget);

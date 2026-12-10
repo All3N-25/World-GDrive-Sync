@@ -32,7 +32,7 @@ import java.util.List;
  * Restore makes the selected Backup the Current Save (after a confirmation), see {@link RestoreScreen}.
  */
 public class BackupsScreen extends Screen {
-	static final DateTimeFormatter WHEN = DateTimeFormatter.ofLocalizedDateTime(FormatStyle.MEDIUM, FormatStyle.SHORT)
+	private static final DateTimeFormatter WHEN = DateTimeFormatter.ofLocalizedDateTime(FormatStyle.MEDIUM, FormatStyle.SHORT)
 			.withZone(ZoneId.systemDefault());
 
 	private final Screen lastScreen;
@@ -142,9 +142,14 @@ public class BackupsScreen extends Screen {
 		minecraft.gui.setScreen(lastScreen);
 	}
 
+	/** "24 Nov 2026, 18:00" in this computer's time zone. */
+	static String formatTimestamp(Instant instant) {
+		return WHEN.format(instant);
+	}
+
 	/** "24 Nov 2026, 18:00 (3h 5m ago)" in this computer's time zone. */
 	static String when(Instant instant) {
-		return WHEN.format(instant) + " (" + SharedWorldsScreen.duration(Duration.between(instant, Instant.now())) + " ago)";
+		return formatTimestamp(instant) + " (" + SharedWorldsScreen.duration(Duration.between(instant, Instant.now())) + " ago)";
 	}
 
 	private static final class BackupList extends ObjectSelectionList<BackupList.Entry> {

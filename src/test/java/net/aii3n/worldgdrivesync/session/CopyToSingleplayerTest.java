@@ -353,6 +353,23 @@ class CopyToSingleplayerTest {
 		assertEquals("keep me", Files.readString(alices.folder().resolve("DistantHorizons.sqlite")));
 	}
 
+	@Test
+	void pickInitialPrefersPreselectedBackupThenCurrentSaveThenFirstAvailable() {
+		CopySource pending = new CopySource.LocalPendingUpload(3);
+		CopySource current = new CopySource.CurrentSave(3);
+		CopySource backupTwo = new CopySource.FromBackup(new Backup("b2", new BackupLabel(2, SHARED_AT, Optional.empty())));
+		CopySource backupOne = new CopySource.FromBackup(new Backup("b1", new BackupLabel(1, SHARED_AT, Optional.empty())));
+		List<CopySource> full = List.of(pending, current, backupTwo, backupOne);
+
+		assertEquals(Optional.empty(), CopySource.pickInitial(List.of(), null));
+		assertEquals(Optional.empty(), CopySource.pickInitial(List.of(), "b1"));
+		assertEquals(Optional.of(backupOne), CopySource.pickInitial(full, "b1"));
+		assertEquals(Optional.of(current), CopySource.pickInitial(full, "missing-backup"));
+		assertEquals(Optional.of(current), CopySource.pickInitial(full, null));
+		assertEquals(Optional.of(pending), CopySource.pickInitial(List.of(pending, backupTwo, backupOne), "missing-backup"));
+		assertEquals(Optional.of(backupTwo), CopySource.pickInitial(List.of(backupTwo, backupOne), null));
+	}
+
 	private Path singleplayerWorld(String folder) throws IOException {
 		Path world = saves.resolve(folder);
 		write(world.resolve("level.dat"), "level data");

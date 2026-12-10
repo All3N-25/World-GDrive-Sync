@@ -65,33 +65,20 @@ public class CopyToSingleplayerScreen extends Screen {
 				loadError = SharedWorlds.describe(error);
 			} else {
 				sources = result;
-				if (!result.isEmpty()) {
-					selectedSource = pickInitialSource(result);
-					nameModel = new SingleplayerCopyName(world.name(), selectedSource);
-				}
+				CopySource.pickInitial(result, preselectedBackupId).ifPresent(initial -> {
+					selectedSource = initial;
+					nameModel = new SingleplayerCopyName(world.name(), initial);
+				});
 			}
 			rebuildWidgets();
 		}, screenExecutor);
 	}
 
-	private CopySource pickInitialSource(List<CopySource> available) {
-		if (preselectedBackupId != null) {
-			for (CopySource source : available) {
-				if (source instanceof CopySource.FromBackup from && from.backup().id().equals(preselectedBackupId)) {
-					return source;
-				}
-			}
-		}
-		for (CopySource source : available) {
-			if (source instanceof CopySource.CurrentSave) return source;
-		}
-		return available.getFirst();
-	}
-
 	@Override
 	protected void init() {
-		if (list != null && list.getSelected() != null) {
-			selectedSource = list.getSelected().source;
+		CopySource current = selectedSource();
+		if (current != null) {
+			selectedSource = current;
 		}
 		layout.removeChildren();
 		list = null;
@@ -110,14 +97,7 @@ public class CopyToSingleplayerScreen extends Screen {
 		nameBox = footer.addChild(new EditBox(font, 300, 20, Component.translatable("world-gdrive-sync.copy.nameLabel")));
 		nameBox.setMaxLength(128);
 		nameBox.setHint(Component.translatable("world-gdrive-sync.copy.nameHint"));
-		if (nameModel != null) {
-			updatingNameBox = true;
-			try {
-				nameBox.setValue(nameModel.currentName());
-			} finally {
-				updatingNameBox = false;
-			}
-		}
+		syncNameBoxFromModel();
 		nameBox.setEditable(nameModel != null);
 		nameBox.setResponder(text -> {
 			if (updatingNameBox || nameModel == null) return;
@@ -184,14 +164,17 @@ public class CopyToSingleplayerScreen extends Screen {
 		}
 	}
 
+	private @Nullable CopySource selectedSource() {
+		return list != null && list.getSelected() != null ? list.getSelected().source : null;
+	}
+
 	private void updateCopyButton() {
 		if (copyButton == null) return;
-		CopySource current = list != null && list.getSelected() != null ? list.getSelected().source : null;
-		copyButton.active = current != null && nameModel != null && nameModel.canSubmit();
+		copyButton.active = selectedSource() != null && nameModel != null && nameModel.canSubmit();
 	}
 
 	private void startCopy() {
-		CopySource source = list != null && list.getSelected() != null ? list.getSelected().source : null;
+		CopySource source = selectedSource();
 		if (source == null || nameModel == null || !nameModel.canSubmit()) return;
 		minecraft.gui.setScreen(new CopyProgressScreen(lastScreen, this, world, source, nameModel.currentName()));
 	}
@@ -266,7 +249,7 @@ public class CopyToSingleplayerScreen extends Screen {
 						if (from.backup().unmerged().isEmpty()) yield null;
 						CrashedSession session = from.backup().unmerged().get();
 						yield Component.translatable("world-gdrive-sync.backups.unmerged",
-								session.hostName(), BackupsScreen.WHEN.format(session.startedAt())).withStyle(ChatFormatting.GOLD);
+								session.hostName(), BackupsScreen.formatTimestamp(session.startedAt())).withStyle(ChatFormatting.GOLD);
 					}
 				};
 			}
