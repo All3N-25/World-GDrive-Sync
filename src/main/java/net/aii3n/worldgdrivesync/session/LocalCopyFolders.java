@@ -55,6 +55,10 @@ final class LocalCopyFolders {
 		return directory.resolve(worldId);
 	}
 
+	void move(Path from, Path to) throws IOException {
+		mover.move(from, to);
+	}
+
 	/** The ids of the worlds with a folder here, whether or not it holds a Local Copy. */
 	List<String> worldIds() throws IOException {
 		if (!Files.isDirectory(directory)) return List.of();

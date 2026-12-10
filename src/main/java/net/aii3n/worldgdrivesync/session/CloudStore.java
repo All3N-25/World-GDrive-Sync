@@ -91,6 +91,13 @@ public interface CloudStore {
 	 */
 	void downloadCurrentSave(String worldId, Path zip, BytesProgress progress) throws IOException;
 
+	/**
+	 * Saves Backup {@code backupId} of {@code worldId} to {@code zip}, replacing that file.
+	 *
+	 * @param progress told how many bytes have arrived so far, out of how many
+	 */
+	void downloadBackup(String worldId, String backupId, Path zip, BytesProgress progress) throws IOException;
+
 	/** How far a transfer has got, in bytes. */
 	@FunctionalInterface
 	interface BytesProgress {

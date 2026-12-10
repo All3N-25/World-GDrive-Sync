@@ -36,20 +36,46 @@ public final class WorldZip {
 	 * open world's {@code session.lock}, the Local Copy's own record and the Local-only Data.
 	 */
 	public static void copyForUpload(Path from, Path to) throws IOException {
-		copy(from, filesToUpload(from), to);
+		copyForUpload(from, to, ProgressListener.NONE);
+	}
+
+	/**
+	 * Copies a saved world folder without {@code session.lock}, the Local Copy's record, or
+	 * Local-only Data, reporting {@link ProgressListener.Step#COPYING} per file.
+	 */
+	public static void copyForUpload(Path from, Path to, ProgressListener progress) throws IOException {
+		copy(from, filesToUpload(from), to, progress);
 	}
 
 	/** Copies a world folder to become a Local Copy: as {@link #copyForUpload}, plus the Local-only Data. */
 	static void copyForLocalCopy(Path from, Path to) throws IOException {
-		copy(from, worldFiles(from), to);
+		copy(from, worldFiles(from), to, ProgressListener.NONE);
 	}
 
-	private static void copy(Path from, List<Path> files, Path to) throws IOException {
+	private static void copy(Path from, List<Path> files, Path to, ProgressListener progress) throws IOException {
+		int done = 0;
 		for (Path file : files) {
 			Path target = to.resolve(from.relativize(file).toString());
 			Files.createDirectories(target.getParent());
 			Files.copy(file, target);
+			progress.onProgress(ProgressListener.Step.COPYING, ++done, files.size());
 		}
+	}
+
+	/**
+	 * Removes top-level {@code session.lock}, the Local Copy record and its temp files, and any
+	 * Local-only Data at any depth inside an unpacked world folder.
+	 */
+	static void removeExcludedFiles(Path worldFolder) throws IOException {
+		if (!Files.isDirectory(worldFolder)) return;
+		List<Path> excluded;
+		try (Stream<Path> walk = Files.walk(worldFolder)) {
+			excluded = walk.filter(Files::isRegularFile)
+					.filter(f -> (f.getParent().equals(worldFolder) && isSkippedAtTopLevel(f.getFileName().toString()))
+							|| LocalOnlyData.includes(f))
+					.toList();
+		}
+		for (Path file : excluded) Files.deleteIfExists(file);
 	}
 
 	private static List<Path> worldFiles(Path worldFolder) throws IOException {

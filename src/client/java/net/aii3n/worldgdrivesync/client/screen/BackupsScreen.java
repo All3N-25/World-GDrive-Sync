@@ -40,6 +40,7 @@ public class BackupsScreen extends Screen {
 	private final HeaderAndFooterLayout layout = new HeaderAndFooterLayout(this, 33, 60);
 	private @Nullable BackupList list;
 	private @Nullable Button restoreButton;
+	private @Nullable Button copyButton;
 
 	/** Null while loading. */
 	private @Nullable List<Backup> backups;
@@ -85,11 +86,13 @@ public class BackupsScreen extends Screen {
 		if (!(world.status() instanceof WorldStatus.Free)) {
 			footer.addChild(text(Component.translatable("world-gdrive-sync.backups.locked").withStyle(ChatFormatting.GOLD)));
 		}
-		LinearLayout buttons = footer.addChild(LinearLayout.horizontal().spacing(8));
+		LinearLayout buttons = footer.addChild(LinearLayout.horizontal().spacing(6));
 		restoreButton = buttons.addChild(Button.builder(Component.translatable("world-gdrive-sync.backups.restore"),
-				b -> confirmRestore()).width(150).build());
-		buttons.addChild(Button.builder(CommonComponents.GUI_BACK, b -> onClose()).width(150).build());
-		updateRestoreButton();
+				b -> confirmRestore()).width(90).build());
+		copyButton = buttons.addChild(Button.builder(Component.translatable("world-gdrive-sync.backups.copy"),
+				b -> copySelected()).width(130).build());
+		buttons.addChild(Button.builder(CommonComponents.GUI_BACK, b -> onClose()).width(80).build());
+		updateButtons();
 
 		layout.arrangeElements();
 		layout.visitWidgets(this::addRenderableWidget);
@@ -107,11 +110,19 @@ public class BackupsScreen extends Screen {
 
 	@Override
 	public void tick() {
-		updateRestoreButton();
+		updateButtons();
 	}
 
-	private void updateRestoreButton() {
-		if (restoreButton != null) restoreButton.active = selected() != null;
+	private void updateButtons() {
+		boolean hasSelection = selected() != null;
+		if (restoreButton != null) restoreButton.active = hasSelection;
+		if (copyButton != null) copyButton.active = hasSelection;
+	}
+
+	private void copySelected() {
+		Backup backup = selected();
+		if (backup == null) return;
+		minecraft.gui.setScreen(new CopyToSingleplayerScreen(this, world, backup.id()));
 	}
 
 	private @Nullable Backup selected() {
@@ -131,9 +142,14 @@ public class BackupsScreen extends Screen {
 		minecraft.gui.setScreen(lastScreen);
 	}
 
+	/** "24 Nov 2026, 18:00" in this computer's time zone. */
+	static String formatTimestamp(Instant instant) {
+		return WHEN.format(instant);
+	}
+
 	/** "24 Nov 2026, 18:00 (3h 5m ago)" in this computer's time zone. */
 	static String when(Instant instant) {
-		return WHEN.format(instant) + " (" + SharedWorldsScreen.duration(Duration.between(instant, Instant.now())) + " ago)";
+		return formatTimestamp(instant) + " (" + SharedWorldsScreen.duration(Duration.between(instant, Instant.now())) + " ago)";
 	}
 
 	private static final class BackupList extends ObjectSelectionList<BackupList.Entry> {
@@ -166,7 +182,7 @@ public class BackupsScreen extends Screen {
 			}
 
 			@Override
-			public void extractContent(GuiGraphicsExtractor graphics, int mouseX, int mouseY, boolean hovered, float a) {
+			public void extractContent(GuiGraphicsExtractor graphics, boolean hovered) {
 				int x = getContentX() + 3;
 				int y = getContentY() + 1;
 				graphics.text(minecraft.font, headline(), x, y, CommonColors.WHITE, false);
