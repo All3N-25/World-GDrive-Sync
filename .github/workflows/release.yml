@@ -1,0 +1,51 @@
+name: release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: checkout repository
+        uses: actions/checkout@v6
+      - name: validate gradle wrapper
+        uses: gradle/actions/wrapper-validation@v6
+      - name: setup jdk
+        uses: actions/setup-java@v5
+        with:
+          java-version: '25'
+          distribution: 'microsoft'
+      - name: make gradle wrapper executable
+        run: chmod +x ./gradlew
+      - name: build
+        run: ./gradlew build
+        env:
+          GDRIVE_CLIENT_ID: ${{ secrets.GDRIVE_CLIENT_ID }}
+          GDRIVE_CLIENT_SECRET: ${{ secrets.GDRIVE_CLIENT_SECRET }}
+      - name: create github release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          shopt -s nullglob
+          jars=()
+          for f in build/libs/*.jar; do
+            case "$f" in
+              *-sources.jar|*-javadoc.jar|*-dev.jar) ;;
+              *) jars+=("$f") ;;
+            esac
+          done
+          if [ "${#jars[@]}" -ne 1 ]; then
+            echo "Expected exactly 1 mod jar in build/libs, found ${#jars[@]}: ${jars[*]}" >&2
+            exit 1
+          fi
+          gh release create "$TAG_NAME" "${jars[0]}" \
+            --verify-tag \
+            --title "$TAG_NAME" \
+            --generate-notes
