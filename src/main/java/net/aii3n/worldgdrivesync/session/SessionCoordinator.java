@@ -2,7 +2,9 @@ package net.aii3n.worldgdrivesync.session;
 
 import java.io.IOException;
 import java.io.InterruptedIOException;
+import java.nio.file.FileAlreadyExistsException;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.time.Instant;
@@ -773,6 +775,109 @@ public final class SessionCoordinator {
 		List<Backup> backups = new ArrayList<>(cloud.listBackups(worldId));
 		backups.sort(Comparator.comparing(Backup::savedAt).reversed());
 		return backups;
+	}
+
+	/**
+	 * Every source of {@code worldId} that can be copied to a singleplayer world: this computer's
+	 * Local Pending Upload (when present), then the Current Save, then Backups newest first.
+	 * Read-only: never touches Locks or modifies the Local Copy.
+	 */
+	public List<CopySource> copySources(String worldId) throws IOException {
+		List<CopySource> sources = new ArrayList<>();
+		LocalCopyRecord.read(folders.of(worldId))
+				.filter(LocalCopyRecord::hasUnsavedProgress)
+				.ifPresent(record -> sources.add(new CopySource.LocalPendingUpload(record.revision())));
+		cloud.readMetadata(worldId)
+				.ifPresent(metadata -> sources.add(new CopySource.CurrentSave(metadata.revision())));
+		for (Backup backup : backups(worldId)) {
+			sources.add(new CopySource.FromBackup(backup));
+		}
+		return List.copyOf(sources);
+	}
+
+	/**
+	 * Copies one source of a Shared World into {@code singleplayerDirectory} as a permanently
+	 * detached singleplayer world. Strictly read-only with respect to the Shared World: never reads
+	 * or changes Locks, and never alters the Local Copy.
+	 */
+	public SingleplayerCopy copyToSingleplayer(String worldId, CopySource source, String levelName,
+			Path singleplayerDirectory, SingleplayerLevelNameWriter levelNameWriter, ProgressListener progress) throws IOException {
+		if (levelName == null || levelName.isBlank()) {
+			throw new IllegalArgumentException("World name cannot be blank");
+		}
+		String trimmed = levelName.strip();
+		Path staging = folders.newStagingFolder();
+		Path zip = folders.newStagingZip();
+		try {
+			switch (source) {
+				case CopySource.LocalPendingUpload local -> copyPendingUploadToStaging(worldId, staging, progress);
+				case CopySource.CurrentSave currentSave -> copyCurrentSaveToStaging(worldId, staging, zip, progress);
+				case CopySource.FromBackup fromBackup -> downloadAndUnpackToStaging(
+						dest -> cloud.downloadBackup(worldId, fromBackup.backup().id(), dest,
+								(done, total) -> progress.onProgress(ProgressListener.Step.DOWNLOADING, done, total)),
+						zip, staging, progress);
+			}
+			levelNameWriter.writeLevelName(staging, trimmed);
+			Path destination = moveToUniqueSingleplayerFolder(staging, singleplayerDirectory, trimmed);
+			return new SingleplayerCopy(destination, trimmed);
+		} finally {
+			LocalCopyFolders.deleteLeftover(zip);
+			LocalCopyFolders.deleteLeftover(staging);
+		}
+	}
+
+	private void copyPendingUploadToStaging(String worldId, Path staging, ProgressListener progress) throws IOException {
+		Path localFolder = folders.of(worldId);
+		LocalCopyRecord.read(localFolder)
+				.filter(LocalCopyRecord::hasUnsavedProgress)
+				.filter(ignored -> Files.isDirectory(localFolder))
+				.orElseThrow(() -> new IOException("No Pending Upload of " + worldId + " on this computer"));
+		WorldZip.copyForUpload(localFolder, staging, progress);
+	}
+
+	private void copyCurrentSaveToStaging(String worldId, Path staging, Path zip, ProgressListener progress) throws IOException {
+		WorldMetadata current = cloud.readMetadata(worldId)
+				.orElseThrow(() -> new IOException("Shared World " + worldId + " has no Current Save"));
+		Path localFolder = folders.of(worldId);
+		Optional<LocalCopyRecord> local = Files.isDirectory(localFolder) ? LocalCopyRecord.read(localFolder) : Optional.empty();
+		if (local.isPresent() && !local.get().hasUnsavedProgress() && local.get().revision() == current.revision()) {
+			WorldZip.copyForUpload(localFolder, staging, progress);
+			return;
+		}
+		downloadAndUnpackToStaging(
+				dest -> cloud.downloadCurrentSave(worldId, dest,
+						(done, total) -> progress.onProgress(ProgressListener.Step.DOWNLOADING, done, total)),
+				zip, staging, progress);
+	}
+
+	@FunctionalInterface
+	private interface ZipDownloader {
+		void downloadTo(Path zip) throws IOException;
+	}
+
+	private static void downloadAndUnpackToStaging(ZipDownloader downloader, Path zip, Path staging, ProgressListener progress) throws IOException {
+		downloader.downloadTo(zip);
+		WorldZip.unzip(zip, staging, progress);
+		WorldZip.removeExcludedFiles(staging);
+	}
+
+	private Path moveToUniqueSingleplayerFolder(Path staging, Path singleplayerDirectory, String levelName) throws IOException {
+		Files.createDirectories(singleplayerDirectory);
+		String base = SingleplayerCopyName.folderNameFor(levelName);
+		for (int suffix = 0; ; suffix++) {
+			String name = suffix == 0 ? base : base + " (" + suffix + ")";
+			Path destination = singleplayerDirectory.resolve(name);
+			if (Files.exists(destination, LinkOption.NOFOLLOW_LINKS)) continue;
+			try {
+				folders.move(staging, destination);
+				return destination;
+			} catch (FileAlreadyExistsException ignored) {
+				// Another folder appeared at this name; advance to the next suffix.
+			} catch (IOException | RuntimeException e) {
+				LocalCopyFolders.deleteLeftover(destination);
+				throw e;
+			}
+		}
 	}
 
 	/**

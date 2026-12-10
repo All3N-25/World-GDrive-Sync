@@ -116,6 +116,7 @@ public abstract class CoordinatorProgressScreen<T> extends Screen implements Pro
 			case UPLOADING -> Component.translatable("world-gdrive-sync.share.uploading", megabytes(done), megabytes(total));
 			case DOWNLOADING -> Component.translatable("world-gdrive-sync.progress.downloading", megabytes(done), megabytes(total));
 			case UNZIPPING -> Component.translatable("world-gdrive-sync.progress.unzipping");
+			case COPYING -> Component.translatable("world-gdrive-sync.progress.copying");
 		};
 		graphics.centeredText(font, label, width / 2, height / 2 - 20, CommonColors.LIGHT_GRAY);
 

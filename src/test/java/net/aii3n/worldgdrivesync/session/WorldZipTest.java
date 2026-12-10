@@ -9,6 +9,8 @@ import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Map;
 import java.util.Random;
 import java.util.stream.Stream;
@@ -19,6 +21,7 @@ import java.util.zip.ZipOutputStream;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -94,6 +97,53 @@ class WorldZipTest {
 		WorldZip.unzip(zip, unzipped, ProgressListener.NONE);
 
 		assertContains(unzipped, files);
+	}
+
+	@Test
+	void copyForUploadReportsCopyingProgressAndSkipsExcludedFiles() throws IOException {
+		Path from = temp.resolve("source");
+		write(from.resolve("level.dat"), "level".getBytes(StandardCharsets.UTF_8));
+		write(from.resolve("region/r.0.0.mca"), "chunks".getBytes(StandardCharsets.UTF_8));
+		write(from.resolve("session.lock"), "lock".getBytes(StandardCharsets.UTF_8));
+		write(from.resolve(LocalCopyRecord.FILE_NAME), "revision=1".getBytes(StandardCharsets.UTF_8));
+		write(from.resolve(LocalCopyRecord.FILE_NAME + "123.tmp"), "tmp".getBytes(StandardCharsets.UTF_8));
+		write(from.resolve("DistantHorizons.sqlite"), "lod".getBytes(StandardCharsets.UTF_8));
+		write(from.resolve("DIM1/data/DistantHorizons.sqlite-wal"), "wal".getBytes(StandardCharsets.UTF_8));
+		Path to = temp.resolve("dest");
+		List<String> events = new ArrayList<>();
+
+		WorldZip.copyForUpload(from, to, (step, done, total) -> events.add(step + ":" + done + "/" + total));
+
+		assertEquals(List.of("COPYING:1/2", "COPYING:2/2"), events);
+		assertTrue(Files.isRegularFile(to.resolve("level.dat")));
+		assertTrue(Files.isRegularFile(to.resolve("region/r.0.0.mca")));
+		assertFalse(Files.exists(to.resolve("session.lock")));
+		assertFalse(Files.exists(to.resolve(LocalCopyRecord.FILE_NAME)));
+		assertFalse(Files.exists(to.resolve(LocalCopyRecord.FILE_NAME + "123.tmp")));
+		assertFalse(Files.exists(to.resolve("DistantHorizons.sqlite")));
+		assertFalse(Files.exists(to.resolve("DIM1/data/DistantHorizons.sqlite-wal")));
+	}
+
+	@Test
+	void removeExcludedFilesRemovesTopLevelSessionLockAndRecordAndNestedLocalOnlyData() throws IOException {
+		Path world = temp.resolve("unpacked");
+		write(world.resolve("level.dat"), "level".getBytes(StandardCharsets.UTF_8));
+		write(world.resolve("session.lock"), "lock".getBytes(StandardCharsets.UTF_8));
+		write(world.resolve(LocalCopyRecord.FILE_NAME), "revision=1".getBytes(StandardCharsets.UTF_8));
+		write(world.resolve(LocalCopyRecord.FILE_NAME + "456.tmp"), "tmp".getBytes(StandardCharsets.UTF_8));
+		write(world.resolve("DistantHorizons.sqlite"), "lod".getBytes(StandardCharsets.UTF_8));
+		write(world.resolve("DIM-1/data/DistantHorizons.sqlite-shm"), "shm".getBytes(StandardCharsets.UTF_8));
+		write(world.resolve("nested/session.lock"), "keep-nested".getBytes(StandardCharsets.UTF_8));
+
+		WorldZip.removeExcludedFiles(world);
+
+		assertTrue(Files.isRegularFile(world.resolve("level.dat")));
+		assertTrue(Files.isRegularFile(world.resolve("nested/session.lock")));
+		assertFalse(Files.exists(world.resolve("session.lock")));
+		assertFalse(Files.exists(world.resolve(LocalCopyRecord.FILE_NAME)));
+		assertFalse(Files.exists(world.resolve(LocalCopyRecord.FILE_NAME + "456.tmp")));
+		assertFalse(Files.exists(world.resolve("DistantHorizons.sqlite")));
+		assertFalse(Files.exists(world.resolve("DIM-1/data/DistantHorizons.sqlite-shm")));
 	}
 
 	private static void assertContains(Path folder, Map<String, byte[]> files) throws IOException {

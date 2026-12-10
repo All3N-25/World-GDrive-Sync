@@ -11,10 +11,12 @@ public interface ProgressListener {
 		ZIPPING,
 		/** Sending the zip to the cloud store. {@code done}/{@code total} count bytes. */
 		UPLOADING,
-		/** Fetching the Current Save from the cloud store. {@code done}/{@code total} count bytes. */
+		/** Fetching the Current Save or a Backup from the cloud store. {@code done}/{@code total} count bytes. */
 		DOWNLOADING,
-		/** Unpacking the downloaded zip into the Local Copy. {@code done}/{@code total} count files. */
-		UNZIPPING
+		/** Unpacking the downloaded zip into the Local Copy or staging folder. {@code done}/{@code total} count files. */
+		UNZIPPING,
+		/** Copying a world folder on disk. {@code done}/{@code total} count files. */
+		COPYING
 	}
 
 	void onProgress(Step step, long done, long total);

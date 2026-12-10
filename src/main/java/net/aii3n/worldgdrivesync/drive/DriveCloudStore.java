@@ -335,6 +335,11 @@ public final class DriveCloudStore implements CloudStore {
 	}
 
 	@Override
+	public void downloadBackup(String worldId, String backupId, Path zip, BytesProgress progress) throws IOException {
+		drive.downloadLargeFile(backupId, zip, progress);
+	}
+
+	@Override
 	public List<Lock> readLocks(String worldId) throws IOException {
 		List<Lock> locks = new ArrayList<>();
 		List<JsonObject> files = new ArrayList<>(search("'" + worldId + "' in parents and " + tagged("lock")));

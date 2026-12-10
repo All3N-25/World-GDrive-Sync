@@ -227,6 +227,18 @@ final class InMemoryCloudStore implements CloudStore {
 		runHook(Call.DOWNLOAD);
 		byte[] bytes = folder(worldId).currentSave;
 		if (bytes == null) throw new IOException("No Current Save in " + worldId);
+		downloadBytes(bytes, zip, progress);
+	}
+
+	@Override
+	public synchronized void downloadBackup(String worldId, String backupId, Path zip, BytesProgress progress) throws IOException {
+		runHook(Call.DOWNLOAD);
+		StoredBackup stored = folder(worldId).backups.get(backupId);
+		if (stored == null) throw new IOException("No such Backup: " + backupId);
+		downloadBytes(stored.zip(), zip, progress);
+	}
+
+	private void downloadBytes(byte[] bytes, Path zip, BytesProgress progress) throws IOException {
 		for (int received = 0; received < bytes.length; ) {
 			received = Math.min(bytes.length, received + CHUNK);
 			if (failDownloads) throw new IOException("Network down (simulated)");

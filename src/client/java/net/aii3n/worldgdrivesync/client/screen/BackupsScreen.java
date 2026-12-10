@@ -32,7 +32,7 @@ import java.util.List;
  * Restore makes the selected Backup the Current Save (after a confirmation), see {@link RestoreScreen}.
  */
 public class BackupsScreen extends Screen {
-	private static final DateTimeFormatter WHEN = DateTimeFormatter.ofLocalizedDateTime(FormatStyle.MEDIUM, FormatStyle.SHORT)
+	static final DateTimeFormatter WHEN = DateTimeFormatter.ofLocalizedDateTime(FormatStyle.MEDIUM, FormatStyle.SHORT)
 			.withZone(ZoneId.systemDefault());
 
 	private final Screen lastScreen;
@@ -40,6 +40,7 @@ public class BackupsScreen extends Screen {
 	private final HeaderAndFooterLayout layout = new HeaderAndFooterLayout(this, 33, 60);
 	private @Nullable BackupList list;
 	private @Nullable Button restoreButton;
+	private @Nullable Button copyButton;
 
 	/** Null while loading. */
 	private @Nullable List<Backup> backups;
@@ -85,11 +86,13 @@ public class BackupsScreen extends Screen {
 		if (!(world.status() instanceof WorldStatus.Free)) {
 			footer.addChild(text(Component.translatable("world-gdrive-sync.backups.locked").withStyle(ChatFormatting.GOLD)));
 		}
-		LinearLayout buttons = footer.addChild(LinearLayout.horizontal().spacing(8));
+		LinearLayout buttons = footer.addChild(LinearLayout.horizontal().spacing(6));
 		restoreButton = buttons.addChild(Button.builder(Component.translatable("world-gdrive-sync.backups.restore"),
-				b -> confirmRestore()).width(150).build());
-		buttons.addChild(Button.builder(CommonComponents.GUI_BACK, b -> onClose()).width(150).build());
-		updateRestoreButton();
+				b -> confirmRestore()).width(90).build());
+		copyButton = buttons.addChild(Button.builder(Component.translatable("world-gdrive-sync.backups.copy"),
+				b -> copySelected()).width(130).build());
+		buttons.addChild(Button.builder(CommonComponents.GUI_BACK, b -> onClose()).width(80).build());
+		updateButtons();
 
 		layout.arrangeElements();
 		layout.visitWidgets(this::addRenderableWidget);
@@ -107,11 +110,19 @@ public class BackupsScreen extends Screen {
 
 	@Override
 	public void tick() {
-		updateRestoreButton();
+		updateButtons();
 	}
 
-	private void updateRestoreButton() {
-		if (restoreButton != null) restoreButton.active = selected() != null;
+	private void updateButtons() {
+		boolean hasSelection = selected() != null;
+		if (restoreButton != null) restoreButton.active = hasSelection;
+		if (copyButton != null) copyButton.active = hasSelection;
+	}
+
+	private void copySelected() {
+		Backup backup = selected();
+		if (backup == null) return;
+		minecraft.gui.setScreen(new CopyToSingleplayerScreen(this, world, backup.id()));
 	}
 
 	private @Nullable Backup selected() {

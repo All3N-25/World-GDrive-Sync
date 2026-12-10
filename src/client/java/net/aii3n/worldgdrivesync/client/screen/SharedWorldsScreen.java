@@ -45,6 +45,7 @@ public class SharedWorldsScreen extends Screen {
 	private @Nullable Button gearButton;
 	private @Nullable Button playButton;
 	private @Nullable Button backupsButton;
+	private @Nullable Button copyButton;
 	private @Nullable WorldList list;
 	private boolean shownConnected;
 
@@ -131,19 +132,23 @@ public class SharedWorldsScreen extends Screen {
 		footer.defaultCellSetting().alignHorizontallyCenter();
 		LinearLayout topRow = footer.addChild(LinearLayout.horizontal().spacing(8));
 		playButton = topRow.addChild(Button.builder(Component.translatable("world-gdrive-sync.sharedWorlds.play"),
-				b -> playSelected()).width(150).build());
+				b -> playSelected()).width(154).build());
 		Button share = topRow.addChild(Button.builder(Component.translatable("world-gdrive-sync.sharedWorlds.share"),
-				b -> minecraft.gui.setScreen(new ShareWorldScreen(this))).width(150).build());
-		LinearLayout bottomRow = footer.addChild(LinearLayout.horizontal().spacing(8));
+				b -> minecraft.gui.setScreen(new ShareWorldScreen(this))).width(154).build());
+		LinearLayout bottomRow = footer.addChild(LinearLayout.horizontal().spacing(4));
 		Button refresh = bottomRow.addChild(Button.builder(Component.translatable("world-gdrive-sync.sharedWorlds.refresh"),
-				b -> refresh()).width(96).build());
+				b -> refresh()).width(60).build());
 		backupsButton = bottomRow.addChild(Button.builder(Component.translatable("world-gdrive-sync.sharedWorlds.backups"),
-				b -> openBackups()).width(96).build());
-		bottomRow.addChild(Button.builder(CommonComponents.GUI_DONE, b -> onClose()).width(100).build());
+				b -> openBackups()).width(64).build());
+		copyButton = bottomRow.addChild(Button.builder(Component.translatable("world-gdrive-sync.sharedWorlds.copy"),
+				b -> openCopy()).width(126).build());
+		bottomRow.addChild(Button.builder(CommonComponents.GUI_DONE, b -> onClose()).width(54).build());
 		share.active = shownConnected;
 		refresh.active = shownConnected && (worlds != null || loadError != null);
 		updatePlayButton();
 		updateBackupsButton();
+		updateCopyButton();
+		updateCopyButton();
 
 		layout.arrangeElements();
 		layout.visitWidgets(this::addRenderableWidget);
@@ -197,8 +202,18 @@ public class SharedWorldsScreen extends Screen {
 		if (backupsButton != null) backupsButton.active = list != null && list.getSelected() != null;
 	}
 
+	private void updateCopyButton() {
+		if (copyButton != null) copyButton.active = list != null && list.getSelected() != null;
+	}
+
 	private void openBackups() {
 		if (list != null && list.getSelected() != null) minecraft.gui.setScreen(new BackupsScreen(this, list.getSelected().world));
+	}
+
+	private void openCopy() {
+		if (list != null && list.getSelected() != null) {
+			minecraft.gui.setScreen(new CopyToSingleplayerScreen(this, list.getSelected().world, null));
+		}
 	}
 
 	private void playSelected() {
@@ -224,6 +239,7 @@ public class SharedWorldsScreen extends Screen {
 		if (shownConnected && SharedWorlds.get().launchRetry().endedCount() != endedCountAtRequest) load();
 		updatePlayButton();
 		updateBackupsButton();
+		updateCopyButton();
 		// Connecting or disconnecting happens elsewhere (settings, or a revoked sign-in found mid-call).
 		boolean connected = GoogleConnection.get().account().isConnected();
 		if (connected != shownConnected) {
