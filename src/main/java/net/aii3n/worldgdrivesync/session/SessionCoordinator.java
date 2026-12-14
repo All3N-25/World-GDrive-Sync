@@ -2,6 +2,7 @@ package net.aii3n.worldgdrivesync.session;
 
 import java.io.IOException;
 import java.io.InterruptedIOException;
+import java.nio.file.DirectoryNotEmptyException;
 import java.nio.file.FileAlreadyExistsException;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
@@ -15,6 +16,7 @@ import java.util.Optional;
 import java.util.OptionalLong;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.function.Consumer;
 import java.util.function.LongConsumer;
 import java.util.function.Supplier;
 
@@ -33,6 +35,8 @@ import net.aii3n.worldgdrivesync.settings.Settings;
 public final class SessionCoordinator {
 	/** How long to wait after writing a Lock for a simultaneous one to show up in the cloud store. */
 	private static final Duration LOCK_SETTLE_TIME = Duration.ofSeconds(3);
+	/** Maximum window to carry unreflected permanent-deletion lag for listing quota checks. */
+	private static final Duration DELETION_LAG_TTL = Duration.ofMinutes(10);
 	private static final System.Logger LOGGER = System.getLogger(SessionCoordinator.class.getName());
 
 	private final CloudStore cloud;
@@ -49,9 +53,14 @@ public final class SessionCoordinator {
 	 * deletes a Lock just taken again.
 	 */
 	private final Set<String> locksToRelease = ConcurrentHashMap.newKeySet();
-	/** See {@link #whenNearlyFull}. */
-	private volatile LongConsumer nearlyFullListener = free -> {
+	private final Object quotaLedgerLock = new Object();
+	private PendingDeletion pendingDeletion;
+	/** See {@link #whenNearlyFullWarning}. */
+	private volatile Consumer<StorageWarning> nearlyFullListener = warning -> {
 	};
+
+	private record PendingDeletion(long ceilingUsage, long unreflectedBytes, Instant expiresAt) {
+	}
 
 	/** A coordinator with the default {@link Settings}. */
 	public SessionCoordinator(CloudStore cloud, SessionClock clock, Path localCopies, Player me) {
@@ -104,19 +113,20 @@ public final class SessionCoordinator {
 	 */
 	public SharedWorldListing sharedWorldListing() throws IOException {
 		List<SharedWorld> worlds = listSharedWorlds();
-		return new SharedWorldListing(worlds, nearlyFullFreeSpace(worlds));
+		return new SharedWorldListing(worlds, nearlyFullWarning(worlds));
 	}
 
-	private OptionalLong nearlyFullFreeSpace(List<SharedWorld> worlds) {
+	private Optional<StorageWarning> nearlyFullWarning(List<SharedWorld> worlds) {
 		try {
 			StorageQuota quota = cloud.storageQuota();
-			if (quota.limit().isEmpty()) return OptionalLong.empty(); // no need to ask for any sizes
+			if (quota.limit().isEmpty()) return Optional.empty(); // no need to ask for any sizes
+			StorageQuota reconciled = reconcileQuota(quota);
 			long largest = 0;
 			for (SharedWorld world : worlds) largest = Math.max(largest, cloud.currentSaveSize(world.id()));
-			return quota.freeSpaceIfNearlyFull(largest);
+			return reconciled.warningIfNearlyFull(largest);
 		} catch (IOException | RuntimeException e) {
 			LOGGER.log(System.Logger.Level.WARNING, "Couldn't check whether the account is nearly full", e);
-			return OptionalLong.empty();
+			return Optional.empty();
 		}
 	}
 
@@ -182,7 +192,8 @@ public final class SessionCoordinator {
 			WorldZip.zip(staging, zip, progress);
 			long size = Files.size(zip);
 
-			return uploadIfItFits(() -> name, size, () -> uploadAsNewWorld(name, staging, zip, size, progress));
+			return uploadIfItFits(() -> name, size,
+					() -> new UploadOutcome<>(uploadAsNewWorld(name, staging, zip, size, progress), 0L));
 		} finally {
 			LocalCopyFolders.deleteLeftover(zip);
 			LocalCopyFolders.deleteLeftover(staging);
@@ -215,29 +226,52 @@ public final class SessionCoordinator {
 		T send() throws IOException;
 	}
 
+	private record UploadOutcome<T>(T value, long deletedBytes) {
+	}
+
 	/**
 	 * Runs {@code sending}, an upload of {@code size} bytes, unless the account's free space is
 	 * smaller than that: then nothing is sent and nothing in the cloud changes. If the free space
 	 * can't be read, the upload is tried and the cloud store's answer decides. After a successful
-	 * one, warns if it left the account nearly full (see {@link #whenNearlyFull}).
+	 * one, warns if it left the account nearly full (see {@link #whenNearlyFullWarning}).
 	 *
 	 * @param worldName asked for only if the upload doesn't fit
 	 * @throws NotEnoughSpaceException if it doesn't fit, by this check or by the cloud store's refusal
 	 */
-	private <T> T uploadIfItFits(Supplier<String> worldName, long size, Sending<T> sending) throws IOException {
-		OptionalLong free = freeSpace();
-		if (free.isPresent() && size > free.getAsLong()) throw new NotEnoughSpaceException(worldName.get(), size, free, null);
-		T sent;
+	private <T> T uploadIfItFits(Supplier<String> worldName, long size, Sending<UploadOutcome<T>> sending) throws IOException {
+		return uploadIfItFits(worldName, size, readQuota(), sending);
+	}
+
+	/**
+	 * Runs {@code sending}, an upload of {@code size} bytes, unless the account's free space is
+	 * smaller than that: then nothing is sent and nothing in the cloud changes. If the free space
+	 * can't be read, the upload is tried and the cloud store's answer decides. After a successful
+	 * one, warns if it left the account nearly full (see {@link #whenNearlyFullWarning}).
+	 *
+	 * @param worldName asked for only if the upload doesn't fit
+	 * @throws NotEnoughSpaceException if it doesn't fit, by this check or by the cloud store's refusal
+	 */
+	private <T> T uploadIfItFits(Supplier<String> worldName, long size, Optional<StorageQuota> rawBefore,
+			Sending<UploadOutcome<T>> sending) throws IOException {
+		Optional<StorageQuota> effectiveBefore = rawBefore.map(this::reconcileQuota);
+		OptionalLong free = effectiveBefore.map(StorageQuota::freeSpace).orElse(OptionalLong.empty());
+		if (free.isPresent() && size > free.getAsLong()) {
+			throw new NotEnoughSpaceException(worldName.get(), size, free,
+					effectiveBefore.map(StorageQuota::hasOtherAccountUsage).orElse(false), null);
+		}
+		UploadOutcome<T> outcome;
 		try {
-			sent = sending.send();
+			outcome = sending.send();
 		} catch (StorageFullException refused) {
 			// Filled up meanwhile. A free space the zip would fit in is out of date, so it isn't quoted.
-			OptionalLong freeAfterRefusal = freeSpace();
+			Optional<StorageQuota> afterRefusal = readQuota().map(this::reconcileQuota);
+			OptionalLong freeAfterRefusal = afterRefusal.map(StorageQuota::freeSpace).orElse(OptionalLong.empty());
 			if (freeAfterRefusal.isPresent() && freeAfterRefusal.getAsLong() >= size) freeAfterRefusal = OptionalLong.empty();
-			throw new NotEnoughSpaceException(worldName.get(), size, freeAfterRefusal, refused);
+			throw new NotEnoughSpaceException(worldName.get(), size, freeAfterRefusal,
+					afterRefusal.map(StorageQuota::hasOtherAccountUsage).orElse(false), refused);
 		}
-		warnIfNearlyFull(size);
-		return sent;
+		warnIfNearlyFull(size, size, outcome.deletedBytes(), rawBefore);
+		return outcome.value();
 	}
 
 	/** The name everyone sees for a world, as well as it can be told, for a message about it. */
@@ -258,25 +292,111 @@ public final class SessionCoordinator {
 	 * free space, on the thread that did the upload.
 	 */
 	public void whenNearlyFull(LongConsumer listener) {
+		whenNearlyFullWarning(warning -> listener.accept(warning.freeBytes()));
+	}
+
+	/**
+	 * Sets who is told when an upload succeeds but leaves the account nearly full, including whether
+	 * non-Drive account storage contributes to usage.
+	 */
+	public void whenNearlyFullWarning(Consumer<StorageWarning> listener) {
 		nearlyFullListener = listener;
 	}
 
 	/** Best effort: the upload has succeeded whatever happens here. */
-	private void warnIfNearlyFull(long uploadedSize) {
+	private void warnIfNearlyFull(long relevantSize, long uploadedBytes, long deletedBytes, Optional<StorageQuota> rawBaseline) {
 		try {
-			cloud.storageQuota().freeSpaceIfNearlyFull(uploadedSize).ifPresent(nearlyFullListener);
+			StorageQuota rawAfter = cloud.storageQuota();
+			StorageQuota effectiveAfter = reconcilePostOperationQuota(rawBaseline, rawAfter, uploadedBytes, deletedBytes);
+			effectiveAfter.warningIfNearlyFull(relevantSize).ifPresent(nearlyFullListener);
 		} catch (IOException | RuntimeException e) {
 			LOGGER.log(System.Logger.Level.WARNING, "Couldn't check whether the account is nearly full", e);
 		}
 	}
 
-	/** The account's free space; empty if it is unlimited or can't be read. */
-	private OptionalLong freeSpace() {
+	/** The account's raw storage quota; empty if it can't be read. */
+	private Optional<StorageQuota> readQuota() {
 		try {
-			return cloud.storageQuota().freeSpace();
+			return Optional.of(cloud.storageQuota());
 		} catch (IOException | RuntimeException e) {
 			LOGGER.log(System.Logger.Level.WARNING, "Couldn't read the free space", e);
-			return OptionalLong.empty();
+			return Optional.empty();
+		}
+	}
+
+	private StorageQuota reconcileQuota(StorageQuota raw) {
+		if (raw.limit().isEmpty()) return raw;
+		synchronized (quotaLedgerLock) {
+			return reconcileQuotaLocked(raw, clock.instant());
+		}
+	}
+
+	private StorageQuota reconcileQuotaLocked(StorageQuota raw, Instant now) {
+		if (pendingDeletion == null) return raw;
+		if (!now.isBefore(pendingDeletion.expiresAt())) {
+			pendingDeletion = null;
+			return raw;
+		}
+		long dropped = Math.max(0L, pendingDeletion.ceilingUsage() - raw.usage());
+		long remaining = Math.clamp(pendingDeletion.unreflectedBytes() - dropped, 0L, pendingDeletion.unreflectedBytes());
+		if (remaining == 0L) {
+			pendingDeletion = null;
+			return raw;
+		}
+		if (dropped > 0L) {
+			pendingDeletion = new PendingDeletion(raw.usage(), remaining, pendingDeletion.expiresAt());
+		}
+		return raw.withUnreflectedDeletion(remaining);
+	}
+
+	private StorageQuota reconcilePostOperationQuota(Optional<StorageQuota> rawBaseline, StorageQuota rawAfter,
+			long uploadedBytes, long deletedBytes) {
+		if (rawAfter.limit().isEmpty()) return rawAfter;
+		synchronized (quotaLedgerLock) {
+			Instant now = clock.instant();
+			if (pendingDeletion != null && !now.isBefore(pendingDeletion.expiresAt())) {
+				pendingDeletion = null;
+			}
+			if (rawBaseline.isEmpty() || rawBaseline.get().limit().isEmpty()) {
+				return reconcileQuotaLocked(rawAfter, now);
+			}
+			long priorUnreflected = 0L;
+			Instant priorExpiresAt = null;
+			if (pendingDeletion != null) {
+				long dropped = Math.max(0L, pendingDeletion.ceilingUsage() - rawBaseline.get().usage());
+				priorUnreflected = Math.clamp(pendingDeletion.unreflectedBytes() - dropped, 0L, pendingDeletion.unreflectedBytes());
+				if (priorUnreflected == 0L) {
+					pendingDeletion = null;
+				} else {
+					priorExpiresAt = pendingDeletion.expiresAt();
+				}
+			}
+			if (deletedBytes <= 0L && priorUnreflected <= 0L) {
+				return rawAfter;
+			}
+			long effectiveBeforeUsage = Math.max(0L, rawBaseline.get().usage() - priorUnreflected);
+			long expectedDelta = uploadedBytes - deletedBytes;
+			long observedDelta = rawAfter.usage() - effectiveBeforeUsage;
+			long maxUnreflected = priorUnreflected + Math.max(0L, deletedBytes);
+			long unreflected = Math.clamp(observedDelta - expectedDelta, 0L, maxUnreflected);
+			if (unreflected > 0L) {
+				Instant expiresAt = deletedBytes > 0L
+						? now.plus(DELETION_LAG_TTL)
+						: (priorExpiresAt != null ? priorExpiresAt : now.plus(DELETION_LAG_TTL));
+				pendingDeletion = new PendingDeletion(rawAfter.usage(), unreflected, expiresAt);
+			} else {
+				pendingDeletion = null;
+			}
+			return rawAfter.withUnreflectedDeletion(unreflected);
+		}
+	}
+
+	private long cleanLeftoverIncoming(String worldId) {
+		try {
+			return cloud.deleteLeftoverIncoming(worldId);
+		} catch (IOException | RuntimeException e) {
+			LOGGER.log(System.Logger.Level.WARNING, "Couldn't clean up leftover incoming upload of " + worldId, e);
+			return 0L;
 		}
 	}
 
@@ -459,8 +579,8 @@ public final class SessionCoordinator {
 				Backup backup = cloud.uploadBackup(worldId, zip, label,
 						sent -> progress.onProgress(ProgressListener.Step.UPLOADING, sent, size));
 				new LocalCopyRecord(record.revision()).write(folder);
-				pruneBackups(worldId);
-				return backup;
+				long prunedBytes = pruneBackups(worldId);
+				return new UploadOutcome<>(backup, prunedBytes);
 			});
 		} finally {
 			LocalCopyFolders.deleteLeftover(zip);
@@ -532,6 +652,8 @@ public final class SessionCoordinator {
 		LocalCopy local = localCopy(worldId).orElseThrow(() -> new IOException("No Local Copy of " + worldId + " to upload"));
 		try {
 			return upload(worldId, local.folder(), true, progress);
+		} catch (SupersededUploadException e) {
+			throw e;
 		} catch (IOException | RuntimeException e) {
 			markPendingUpload(local.folder(), e);
 			throw e;
@@ -591,7 +713,14 @@ public final class SessionCoordinator {
 			throw new IOException(held.get().hostName() + " is hosting this world now, so your Pending Upload can't be uploaded");
 		}
 		heldLocks.add(worldId); // Kept since before a restart, or just taken: Heartbeats from now on.
-		return new RetryResult.Uploaded(quit(worldId, progress));
+		try {
+			return new RetryResult.Uploaded(quit(worldId, progress));
+		} catch (SupersededUploadException superseded) {
+			WorldMetadata newer = cloud.readMetadata(worldId)
+					.orElseThrow(() -> new IOException("Shared World " + worldId + " has no Current Save"));
+			download(worldId, newer, progress);
+			return new RetryResult.KeptAsUnmergedBackup(superseded.unmergedBackup());
+		}
 	}
 
 	/**
@@ -600,11 +729,12 @@ public final class SessionCoordinator {
 	 * so no room is needed for it.
 	 */
 	private RetryResult finishStoredUpload(String worldId, WorldMetadata current) throws IOException {
+		Optional<StorageQuota> rawBaseline = readQuota();
 		new LocalCopyRecord(current.revision()).write(folders.of(worldId));
-		pruneBackups(worldId);
+		long prunedBytes = pruneBackups(worldId);
 		releaseLockOrRetryLater(worldId);
 		try {
-			warnIfNearlyFull(cloud.currentSaveSize(worldId));
+			warnIfNearlyFull(cloud.currentSaveSize(worldId), 0L, prunedBytes, rawBaseline);
 		} catch (IOException | RuntimeException e) {
 			LOGGER.log(System.Logger.Level.WARNING, "Couldn't check whether the account is nearly full", e);
 		}
@@ -680,21 +810,43 @@ public final class SessionCoordinator {
 			ensureStillHost(worldId, previous, local);
 
 			WorldMetadata next = new WorldMetadata(previous.revision() + 1, clock.instant());
-			return uploadIfItFits(() -> worldName(worldId), size, () -> {
+			BackupLabel unmergedFallback = new BackupLabel(
+					local.map(LocalCopyRecord::revision).orElse(previous.revision()),
+					next.savedAt(),
+					Optional.of(new CrashedSession(me.id(), me.name(),
+							local.flatMap(LocalCopyRecord::sessionStartedAt).orElse(next.savedAt()))));
+			Optional<StorageQuota> rawBeforeCleanup = readQuota();
+			long cleanedIncoming = cleanLeftoverIncoming(worldId);
+			Optional<StorageQuota> rawBeforeUpload = rawBeforeCleanup;
+			if (cleanedIncoming > 0L) {
+				rawBeforeUpload = readQuota();
+				rawBeforeUpload.ifPresent(afterCleanup -> reconcilePostOperationQuota(rawBeforeCleanup, afterCleanup, 0L, cleanedIncoming));
+			}
+			ReplaceResult result = uploadIfItFits(() -> worldName(worldId), size, rawBeforeUpload, () -> {
 				// Written before sending: the upload may be stored although its answer never arrives.
 				if (local.isPresent()) {
 					local.get().withSentUpload(Optional.of(new LocalCopyRecord.SentUpload(next, contents))).write(localFolder);
 				}
-				cloud.replaceCurrentSave(worldId, zip, next, BackupLabel.of(previous),
-						sent -> progress.onProgress(ProgressListener.Step.UPLOADING, sent, size));
-				LocalCopyRecord uploaded = LocalCopyRecord.read(localFolder).orElse(new LocalCopyRecord(next.revision()))
-						.withRevision(next.revision()).withPendingUpload(false).withSentUpload(Optional.empty());
-				if (endsSession) uploaded = uploaded.withSessionStartedAt(Optional.empty());
-				uploaded.write(localFolder);
-				pruneBackups(worldId);
+				ReplaceResult replaced = cloud.replaceCurrentSave(worldId, zip, next, BackupLabel.of(previous),
+						unmergedFallback, sent -> progress.onProgress(ProgressListener.Step.UPLOADING, sent, size));
+				if (replaced instanceof ReplaceResult.Replaced) {
+					LocalCopyRecord uploaded = LocalCopyRecord.read(localFolder).orElse(new LocalCopyRecord(next.revision()))
+							.withRevision(next.revision()).withPendingUpload(false).withSentUpload(Optional.empty());
+					if (endsSession) uploaded = uploaded.withSessionStartedAt(Optional.empty());
+					uploaded.write(localFolder);
+				} else if (local.isPresent()) {
+					LocalCopyRecord kept = local.get().withPendingUpload(false).withSentUpload(Optional.empty());
+					if (endsSession) kept = kept.withSessionStartedAt(Optional.empty());
+					kept.write(localFolder);
+				}
+				long prunedBytes = pruneBackups(worldId);
 				if (endsSession) releaseLockOrRetryLater(worldId);
-				return next;
+				return new UploadOutcome<>(replaced, prunedBytes);
 			});
+			if (result instanceof ReplaceResult.KeptAsUnmergedBackup(Backup unmerged)) {
+				throw new SupersededUploadException(unmerged);
+			}
+			return next;
 		} finally {
 			LocalCopyFolders.deleteLeftover(zip);
 		}
@@ -806,9 +958,12 @@ public final class SessionCoordinator {
 			throw new IllegalArgumentException("World name cannot be blank");
 		}
 		String trimmed = levelName.strip();
-		Path staging = folders.newStagingFolder();
-		Path zip = folders.newStagingZip();
+		Files.createDirectories(singleplayerDirectory);
+		Path staging = null;
+		Path zip = null;
 		try {
+			staging = Files.createTempDirectory(singleplayerDirectory, ".wgds-");
+			zip = folders.newStagingZip();
 			switch (source) {
 				case CopySource.LocalPendingUpload local -> copyPendingUploadToStaging(worldId, staging, progress);
 				case CopySource.CurrentSave currentSave -> copyCurrentSaveToStaging(worldId, staging, zip, progress);
@@ -821,8 +976,8 @@ public final class SessionCoordinator {
 			Path destination = moveToUniqueSingleplayerFolder(staging, singleplayerDirectory, trimmed);
 			return new SingleplayerCopy(destination, trimmed);
 		} finally {
-			LocalCopyFolders.deleteLeftover(zip);
-			LocalCopyFolders.deleteLeftover(staging);
+			if (zip != null) LocalCopyFolders.deleteLeftover(zip);
+			if (staging != null) LocalCopyFolders.deleteLeftover(staging);
 		}
 	}
 
@@ -864,6 +1019,7 @@ public final class SessionCoordinator {
 	private Path moveToUniqueSingleplayerFolder(Path staging, Path singleplayerDirectory, String levelName) throws IOException {
 		Files.createDirectories(singleplayerDirectory);
 		String base = SingleplayerCopyName.folderNameFor(levelName);
+		int raceRetries = 0;
 		for (int suffix = 0; ; suffix++) {
 			String name = suffix == 0 ? base : base + " (" + suffix + ")";
 			Path destination = singleplayerDirectory.resolve(name);
@@ -871,11 +1027,9 @@ public final class SessionCoordinator {
 			try {
 				folders.move(staging, destination);
 				return destination;
-			} catch (FileAlreadyExistsException ignored) {
-				// Another folder appeared at this name; advance to the next suffix.
-			} catch (IOException | RuntimeException e) {
-				LocalCopyFolders.deleteLeftover(destination);
-				throw e;
+			} catch (FileAlreadyExistsException | DirectoryNotEmptyException e) {
+				if (!Files.exists(destination, LinkOption.NOFOLLOW_LINKS) || ++raceRetries > 10) throw e;
+				// Another folder appeared at this name; advance to the next suffix without touching it.
 			}
 		}
 	}
@@ -900,7 +1054,11 @@ public final class SessionCoordinator {
 					.orElseThrow(() -> new IOException("Shared World " + worldId + " has no Current Save"));
 			WorldMetadata next = new WorldMetadata(previous.revision() + 1, clock.instant());
 			Backup replaced = cloud.restoreBackup(worldId, backupId, next, BackupLabel.of(previous));
-			pruneBackups(worldId);
+			Optional<StorageQuota> rawBaseline = readQuota();
+			long prunedBytes = pruneBackups(worldId);
+			if (prunedBytes > 0L) {
+				readQuota().ifPresent(rawAfter -> reconcilePostOperationQuota(rawBaseline, rawAfter, 0L, prunedBytes));
+			}
 			return new RestoreResult.Restored(next, replaced);
 		} finally {
 			releaseLock(worldId);
@@ -913,16 +1071,19 @@ public final class SessionCoordinator {
 	 * they are rare. Best effort: the new Current Save is already in place, so a failure here only
 	 * leaves extra Backups, which the next upload prunes.
 	 */
-	private void pruneBackups(String worldId) {
+	private long pruneBackups(String worldId) {
+		long deletedBytes = 0L;
 		try {
 			List<Backup> newestFirst = backups(worldId).stream().filter(backup -> backup.unmerged().isEmpty()).toList();
 			int keep = settings.get().backupCount();
 			for (Backup old : newestFirst.subList(Math.min(keep, newestFirst.size()), newestFirst.size())) {
 				cloud.deleteBackup(worldId, old.id());
+				deletedBytes += Math.max(0L, old.size());
 			}
 		} catch (IOException e) {
 			LOGGER.log(System.Logger.Level.WARNING, "Couldn't delete old Backups of " + worldId + "; will retry after the next upload", e);
 		}
+		return deletedBytes;
 	}
 
 	private void releaseLock(String worldId) throws IOException {

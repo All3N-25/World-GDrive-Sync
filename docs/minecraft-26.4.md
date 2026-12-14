@@ -35,7 +35,7 @@ What the decompiled 26.4 sources say that memory of 1.21.x gets wrong (and what 
 - **Opening a world outside `saves/`** needs no mixin: `new WorldOpenFlows(mc, LevelStorageSource.createDefault(sharedsavesDir)).openWorld(levelId, onCancel)`. The integrated server then saves into that folder. See `SharedWorldLauncher`.
 - **Save-and-quit** (`Minecraft.disconnectFromWorld`) blocks the client thread until the integrated server has fully stopped, then shows the title screen. After `ServerLifecycleEvents.SERVER_STOPPED` the world folder is complete and unlocked.
 - **Closing the window or a crash** gives no chance to upload. That's why the Local Copy record carries a session marker, set on Play and cleared only after a successful final upload.
-- **Saving while hosting:** `server.saveEverything(true, true, true)` must run on the server thread (`server.submit`). Copy the world folder on that same thread: chunk unloads keep writing region files, so a zip of the live folder taken off-thread can catch them half-written.
+- **Saving while hosting:** `server.saveEverything(true, true, true)` must run on the server thread (`server.submit`), and flushes `region/`, `entities/`, `data/`, and `level.dat` synchronously, while `PoiManager` (`SectionStorage.flushAll()`) queues `poi/*.mca` writes onto its background `IOWorker` without joining. Call `((SectionStorageAccessor) level.getPoiManager()).wgds$simpleRegionStorage().synchronize(true).join()` for every `ServerLevel` and copy the world folder on that same thread: chunk unloads keep writing region files, so a zip of the live folder taken off-thread can catch them half-written.
 - **`session.lock`** is held with a `FileLock` while the world is open. Always leave it out of copies and zips.
 
 ## Threads and timers

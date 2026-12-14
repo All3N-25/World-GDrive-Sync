@@ -1,15 +1,14 @@
 package net.aii3n.worldgdrivesync.client;
 
-import net.aii3n.worldgdrivesync.session.ByteSize;
-import net.aii3n.worldgdrivesync.session.NotEnoughSpaceException;
-import net.aii3n.worldgdrivesync.session.StorageFullException;
+import net.aii3n.worldgdrivesync.session.StorageNotice;
+import net.aii3n.worldgdrivesync.session.StorageWarning;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.components.toasts.SystemToast;
 import net.minecraft.network.chat.Component;
 
 import java.util.Optional;
 
-/** What the player is told about the room left in Google Drive, on screens and in toasts. */
+/** What the player is told about the room left in the shared Google account, on screens and in toasts. */
 public final class StorageMessages {
 	private static final SystemToast.SystemToastId NOT_ENOUGH_SPACE = new SystemToast.SystemToastId(15_000L);
 	private static final SystemToast.SystemToastId NEARLY_FULL = new SystemToast.SystemToastId(10_000L);
@@ -18,24 +17,20 @@ public final class StorageMessages {
 	}
 
 	/**
-	 * What to tell the player if {@code failure} was for want of room in Google Drive: why, and what
-	 * to do about it. Empty for any other failure.
+	 * What to tell the player if {@code failure} was for want of room in Google storage: why, and
+	 * what to do about it. Empty for any other failure.
 	 */
 	public static Optional<Component> outOfSpace(Throwable failure) {
-		return NotEnoughSpaceException.in(failure).map(StorageMessages::notEnoughSpace)
-				.or(() -> StorageFullException.in(failure).map(full -> Component.translatable("world-gdrive-sync.storageFull")));
+		return StorageNotice.outOfSpace(failure).map(StorageMessages::component);
 	}
 
-	private static Component notEnoughSpace(NotEnoughSpaceException refused) {
-		String needed = ByteSize.format(refused.needed());
-		return refused.free().isPresent()
-				? Component.translatable("world-gdrive-sync.noSpace", refused.worldName(), needed, ByteSize.format(refused.free().getAsLong()))
-				: Component.translatable("world-gdrive-sync.noSpace.unknownFree", refused.worldName(), needed);
+	/** The warning that the shared Google account has little free storage left. */
+	public static Component nearlyFull(StorageWarning warning) {
+		return component(StorageNotice.nearlyFull(warning));
 	}
 
-	/** The warning that Google Drive has only {@code free} bytes left. */
-	public static Component nearlyFull(long free) {
-		return Component.translatable("world-gdrive-sync.nearlyFull", ByteSize.format(free));
+	private static Component component(StorageNotice notice) {
+		return Component.translatable(notice.translationKey(), notice.args().toArray());
 	}
 
 	// Client thread.
@@ -45,8 +40,8 @@ public final class StorageMessages {
 	}
 
 	// Client thread.
-	static void showNearlyFullToast(Minecraft minecraft, long free) {
+	static void showNearlyFullToast(Minecraft minecraft, StorageWarning warning) {
 		SystemToast.addOrUpdate(minecraft.gui.toastManager(), NEARLY_FULL,
-				Component.translatable("world-gdrive-sync.nearlyFull.title"), nearlyFull(free));
+				Component.translatable("world-gdrive-sync.nearlyFull.title"), nearlyFull(warning));
 	}
 }

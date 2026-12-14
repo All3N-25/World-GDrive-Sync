@@ -1,6 +1,7 @@
 package net.aii3n.worldgdrivesync.client;
 
 import net.aii3n.worldgdrivesync.WorldGDriveSync;
+import net.aii3n.worldgdrivesync.client.mixin.SectionStorageAccessor;
 import net.aii3n.worldgdrivesync.session.OpenWorldCopier;
 import net.aii3n.worldgdrivesync.session.ProgressListener;
 import net.aii3n.worldgdrivesync.session.WhileHosted;
@@ -9,6 +10,7 @@ import net.aii3n.worldgdrivesync.session.WorldZip;
 import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
 import net.minecraft.client.Minecraft;
 import net.minecraft.server.MinecraftServer;
+import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.level.storage.LevelResource;
 
 import java.io.IOException;
@@ -72,6 +74,10 @@ final class PeriodicUpload {
 	/** Server thread. */
 	private static void saveWorldInto(MinecraftServer server, Path folder) throws IOException {
 		server.saveEverything(true, true, true);
+		for (ServerLevel level : server.getAllLevels()) {
+			// saveEverything flushes PoiManager asynchronously via IOWorker without joining it.
+			((SectionStorageAccessor) level.getPoiManager()).wgds$simpleRegionStorage().synchronize(true).join();
+		}
 		WorldZip.copyForUpload(server.getWorldPath(LevelResource.ROOT), folder);
 	}
 }

@@ -51,7 +51,7 @@ public final class SharedWorlds {
 			User user = minecraft.getUser();
 			SessionCoordinator created = new SessionCoordinator(new DriveCloudStore(GoogleConnection.get().account()), SessionClock.system(),
 					localCopies, new Player(user.getProfileId().toString(), user.getName()), settings::current);
-			created.whenNearlyFull(free -> minecraft.execute(() -> StorageMessages.showNearlyFullToast(minecraft, free)));
+			created.whenNearlyFullWarning(warning -> minecraft.execute(() -> StorageMessages.showNearlyFullToast(minecraft, warning)));
 			return created;
 		}), settings);
 	}

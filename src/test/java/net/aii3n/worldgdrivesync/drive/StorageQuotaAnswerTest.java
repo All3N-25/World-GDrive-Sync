@@ -8,7 +8,9 @@ import java.io.IOException;
 import java.util.OptionalLong;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /** Reading Drive's answer to {@code about.get?fields=storageQuota}, whose numbers are strings. */
 class StorageQuotaAnswerTest {
@@ -21,8 +23,21 @@ class StorageQuotaAnswerTest {
 		StorageQuota quota = read("{\"storageQuota\":{\"limit\":\"16106127360\",\"usage\":\"106127360\","
 				+ "\"usageInDrive\":\"100\",\"usageInDriveTrash\":\"0\"}}");
 
-		assertEquals(new StorageQuota(OptionalLong.of(16106127360L), 106127360L), quota);
+		assertEquals(new StorageQuota(OptionalLong.of(16106127360L), 106127360L,
+				OptionalLong.of(100L), OptionalLong.of(0L)), quota);
 		assertEquals(OptionalLong.of(16000000000L), quota.freeSpace());
+		assertTrue(quota.hasOtherAccountUsage());
+	}
+
+	@Test
+	void driveOnlyUsageWithoutTrashDoesNotFlagOtherServices() throws Exception {
+		StorageQuota quota = read("{\"storageQuota\":{\"limit\":\"16106127360\",\"usage\":\"500\","
+				+ "\"usageInDrive\":\"500\",\"usageInDriveTrash\":\"0\"}}");
+		assertFalse(quota.hasOtherAccountUsage());
+
+		StorageQuota trashed = read("{\"storageQuota\":{\"limit\":\"16106127360\",\"usage\":\"500\","
+				+ "\"usageInDrive\":\"500\",\"usageInDriveTrash\":\"128\"}}");
+		assertTrue(trashed.hasOtherAccountUsage());
 	}
 
 	@Test

@@ -1631,6 +1631,97 @@ class SessionCoordinatorTest {
 		assertEquals("Alice's overworld LODs", Files.readString(folder.resolve(OVERWORLD_LODS)));
 	}
 
+	@Test
+	void aDelayedQuitAfterTakeoverAndNewerUploadsKeepsFriendsRevisionAndSavesUnmergedBackup(@TempDir Path bobsSharedsaves) throws Exception {
+		SharedWorld shared = coordinator().share(singleplayerWorld("Survival"), "Survival", ProgressListener.NONE);
+		LocalCopy alices = ((PlayResult.Ready) coordinator().play(shared.id(), ProgressListener.NONE)).localCopy();
+		write(alices.folder().resolve("region/r.0.0.mca"), "Alice progress");
+
+		SessionCoordinator bob = friend(bobsSharedsaves);
+		cloud.beforeNext(InMemoryCloudStore.Call.REPLACE, () -> {
+			clock.advance(Duration.ofMinutes(15));
+			LocalCopy bobs = ((PlayResult.Ready) bob.takeOver(shared.id(), ProgressListener.NONE)).localCopy();
+			write(bobs.folder().resolve("region/r.0.0.mca"), "Bob rev 2");
+			bob.quit(shared.id(), ProgressListener.NONE);
+
+			bobs = ((PlayResult.Ready) bob.play(shared.id(), ProgressListener.NONE)).localCopy();
+			write(bobs.folder().resolve("region/r.0.0.mca"), "Bob rev 3");
+			bob.quit(shared.id(), ProgressListener.NONE);
+		});
+
+		SupersededUploadException superseded = assertThrows(SupersededUploadException.class,
+				() -> coordinator().quit(shared.id(), ProgressListener.NONE));
+
+		assertEquals(3, cloud.metadata(shared.id()).revision());
+		assertEquals("Bob rev 3", cloud.currentSaveEntries(shared.id()).get("region/r.0.0.mca"));
+		assertEquals("Alice progress", cloud.backupEntries(shared.id(), superseded.unmergedBackup().id()).get("region/r.0.0.mca"));
+		assertTrue(superseded.unmergedBackup().unmerged().isPresent());
+		assertEquals(List.of(), coordinator().pendingUploads());
+		assertEquals(List.of(), cloud.lockHolders(shared.id()));
+
+		// Next Play downloads Bob's Revision 3 without creating a duplicate Unmerged Backup.
+		int backupsBeforePlay = coordinator().backups(shared.id()).size();
+		PlayResult.Ready resumed = assertInstanceOf(PlayResult.Ready.class, coordinator().play(shared.id(), ProgressListener.NONE));
+		assertEquals(3, resumed.localCopy().revision());
+		assertTrue(resumed.unmergedBackup().isEmpty());
+		assertEquals("Bob rev 3", Files.readString(resumed.localCopy().folder().resolve("region/r.0.0.mca")));
+		assertEquals(backupsBeforePlay, coordinator().backups(shared.id()).size());
+	}
+
+	@Test
+	void retryPendingUploadKeepsUnmergedBackupAndDownloadsNewerWhenSupersededMidUpload(@TempDir Path bobsSharedsaves) throws Exception {
+		SharedWorld shared = coordinator().share(singleplayerWorld("Survival"), "Survival", ProgressListener.NONE);
+		LocalCopy alices = ((PlayResult.Ready) coordinator().play(shared.id(), ProgressListener.NONE)).localCopy();
+		write(alices.folder().resolve("region/r.0.0.mca"), "Alice pending");
+		cloud.failUploads();
+		assertThrows(IOException.class, () -> coordinator().quit(shared.id(), ProgressListener.NONE));
+		cloud.uploadsWork();
+
+		SessionCoordinator bob = friend(bobsSharedsaves);
+		cloud.beforeNext(InMemoryCloudStore.Call.REPLACE, () -> {
+			clock.advance(Duration.ofMinutes(15));
+			LocalCopy bobs = ((PlayResult.Ready) bob.takeOver(shared.id(), ProgressListener.NONE)).localCopy();
+			write(bobs.folder().resolve("region/r.0.0.mca"), "Bob rev 2");
+			bob.quit(shared.id(), ProgressListener.NONE);
+		});
+
+		RetryResult result = coordinator().retryPendingUpload(shared.id(), ProgressListener.NONE);
+
+		Backup unmerged = assertInstanceOf(RetryResult.KeptAsUnmergedBackup.class, result).backup();
+		assertEquals("Alice pending", cloud.backupEntries(shared.id(), unmerged.id()).get("region/r.0.0.mca"));
+		assertEquals(List.of(), coordinator().pendingUploads());
+		assertEquals(List.of(), cloud.lockHolders(shared.id()));
+		LocalCopy updated = coordinator().localCopy(shared.id()).orElseThrow();
+		assertEquals(2, updated.revision());
+		assertFalse(updated.pendingUpload());
+		assertEquals("Bob rev 2", Files.readString(updated.folder().resolve("region/r.0.0.mca")));
+	}
+
+	@Test
+	void periodicUploadPreservesSessionStartedAtWhenSuperseded(@TempDir Path bobsSharedsaves) throws Exception {
+		SharedWorld shared = coordinator().share(singleplayerWorld("Survival"), "Survival", ProgressListener.NONE);
+		LocalCopy alices = ((PlayResult.Ready) coordinator().play(shared.id(), ProgressListener.NONE)).localCopy();
+		Instant sessionStart = LocalCopyRecord.read(alices.folder()).orElseThrow().sessionStartedAt().orElseThrow();
+		write(alices.folder().resolve("region/r.0.0.mca"), "Alice periodic");
+
+		SessionCoordinator bob = friend(bobsSharedsaves);
+		cloud.beforeNext(InMemoryCloudStore.Call.REPLACE, () -> {
+			clock.advance(Duration.ofMinutes(15));
+			LocalCopy bobs = ((PlayResult.Ready) bob.takeOver(shared.id(), ProgressListener.NONE)).localCopy();
+			write(bobs.folder().resolve("region/r.0.0.mca"), "Bob rev 2");
+			bob.quit(shared.id(), ProgressListener.NONE);
+		});
+
+		SupersededUploadException superseded = assertThrows(SupersededUploadException.class,
+				() -> coordinator().periodicUpload(shared.id(),
+						folder -> WorldZip.copyForUpload(alices.folder(), folder), ProgressListener.NONE));
+
+		assertEquals("Alice periodic", cloud.backupEntries(shared.id(), superseded.unmergedBackup().id()).get("region/r.0.0.mca"));
+		LocalCopyRecord after = LocalCopyRecord.read(alices.folder()).orElseThrow();
+		assertFalse(after.pendingUpload());
+		assertEquals(Optional.of(sessionStart), after.sessionStartedAt());
+	}
+
 	/** Makes a Current Save at the next Revision holding {@code files}, however the mod would zip them. */
 	private void replaceCurrentSave(String worldId, Map<String, String> files, Path elsewhere) throws IOException {
 		Path zip = elsewhere.resolve("current.zip");
@@ -1643,7 +1734,7 @@ class SessionCoordinatorTest {
 		}
 		WorldMetadata previous = cloud.metadata(worldId);
 		cloud.replaceCurrentSave(worldId, zip, new WorldMetadata(previous.revision() + 1, clock.instant()),
-				BackupLabel.of(previous), sent -> { });
+				BackupLabel.of(previous), BackupLabel.of(previous), sent -> { });
 	}
 
 	// --- Backups ---
