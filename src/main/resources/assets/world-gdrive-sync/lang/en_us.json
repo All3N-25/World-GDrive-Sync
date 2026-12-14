@@ -35,6 +35,7 @@
 	"world-gdrive-sync.progress.unzipping": "Unpacking the world…",
 	"world-gdrive-sync.progress.copying": "Copying the world…",
 	"world-gdrive-sync.upload.title": "Uploading Shared World…",
+	"world-gdrive-sync.upload.unmerged": "Someone Took Over this Shared World and uploaded a newer Revision while you were hosting, so your progress wasn't uploaded over theirs. It was kept as an Unmerged Backup with your name (see Backups), and your Lock was released.",
 	"world-gdrive-sync.upload.failed": "Upload failed: %s. Unless someone Took Over, you still hold the Lock, so nobody else can start the world. Your progress is safe on this computer as a Pending Upload: it is retried the next time you start the game, or press Retry Upload on the Shared Worlds screen.",
 	"world-gdrive-sync.retry.failed": "Upload failed again: %s. Your progress is still a Pending Upload on this computer.",
 	"world-gdrive-sync.sharedWorlds.pendingUpload": "Pending Upload: your progress isn't in Google Drive yet",
@@ -102,12 +103,14 @@
 	"world-gdrive-sync.settings.staleTimeout": "Stale after",
 	"world-gdrive-sync.settings.staleTimeout.minutes": "%s min",
 	"world-gdrive-sync.settings.staleTimeout.tooltip": "A Host whose game hasn't checked in for this long shows as Stale, and friends can Take Over.",
-	"world-gdrive-sync.noSpace": "Not enough Google Drive space to upload %s: needs %s, %s free. Free up space in Google Drive, then try again.",
-	"world-gdrive-sync.noSpace.unknownFree": "Not enough Google Drive space to upload %s: needs %s. Free up space in Google Drive, then try again.",
-	"world-gdrive-sync.storageFull": "Not enough Google Drive space. Free up space in Google Drive, then try again.",
+	"world-gdrive-sync.noSpace": "Not enough Google account storage to upload %s: needs %s, %s free. Free up space in Google Drive, then try again.",
+	"world-gdrive-sync.noSpace.otherServices": "Not enough Google account storage to upload %s: needs %s, %s free (includes Drive Trash, Gmail, and Google Photos). Free up space in the shared Google account, then try again.",
+	"world-gdrive-sync.noSpace.unknownFree": "Not enough Google account storage to upload %s: needs %s. Free up space in the shared Google account, then try again.",
+	"world-gdrive-sync.storageFull": "Not enough Google account storage. Free up space in the shared Google account (Drive, Trash, Gmail, or Google Photos), then try again.",
 	"world-gdrive-sync.noSpace.title": "Not Enough Space",
 	"world-gdrive-sync.upload.noSpace": "%s You still hold the Lock, and your progress is a Pending Upload on this computer.",
 	"world-gdrive-sync.retry.noSpace": "%s Your progress is still a Pending Upload on this computer.",
-	"world-gdrive-sync.nearlyFull.title": "Google Drive",
-	"world-gdrive-sync.nearlyFull": "Google Drive is nearly full: %s left"
+	"world-gdrive-sync.nearlyFull.title": "Google Account Storage",
+	"world-gdrive-sync.nearlyFull": "Google account storage is nearly full: %s left",
+	"world-gdrive-sync.nearlyFull.otherServices": "Google account storage is nearly full: %s left (includes Drive Trash, Gmail, and Photos)"
 }

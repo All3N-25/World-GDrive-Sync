@@ -12,6 +12,7 @@ import net.aii3n.worldgdrivesync.session.CloudStore;
 import net.aii3n.worldgdrivesync.session.CloudWorld;
 import net.aii3n.worldgdrivesync.session.CrashedSession;
 import net.aii3n.worldgdrivesync.session.Lock;
+import net.aii3n.worldgdrivesync.session.ReplaceResult;
 import net.aii3n.worldgdrivesync.session.StorageQuota;
 import net.aii3n.worldgdrivesync.session.WorldMetadata;
 
@@ -19,6 +20,7 @@ import java.io.FileNotFoundException;
 import java.io.IOException;
 import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Instant;
 import java.util.ArrayList;
@@ -56,16 +58,22 @@ public final class DriveCloudStore implements CloudStore {
 	private static final System.Logger LOGGER = System.getLogger(DriveCloudStore.class.getName());
 
 	private final DriveHttp drive;
+	private final String api;
 	private volatile String rootId;
 
 	public DriveCloudStore(GoogleAccount account) {
-		this.drive = new DriveHttp(account);
+		this(new DriveHttp(account), API);
+	}
+
+	DriveCloudStore(DriveHttp drive, String api) {
+		this.drive = drive;
+		this.api = api;
 	}
 
 	/** {@code about.get}, which the {@code drive.file} permission allows; {@code fields} is required. */
 	@Override
 	public StorageQuota storageQuota() throws IOException {
-		return storageQuota(drive.getJson(API + "/about?fields=storageQuota"));
+		return storageQuota(drive.getJson(api + "/about?fields=storageQuota"));
 	}
 
 	/** Reads {@code about.get}'s answer: bytes as strings, and no {@code limit} for unlimited storage. */
@@ -73,11 +81,24 @@ public final class DriveCloudStore implements CloudStore {
 		try {
 			JsonObject quota = about.getAsJsonObject("storageQuota");
 			String limit = string(quota, "limit");
-			return new StorageQuota(limit == null ? OptionalLong.empty() : OptionalLong.of(Long.parseLong(limit)),
-					Long.parseLong(string(quota, "usage")));
+			return new StorageQuota(
+					limit == null ? OptionalLong.empty() : OptionalLong.of(Long.parseLong(limit)),
+					Long.parseLong(string(quota, "usage")),
+					optionalLong(quota, "usageInDrive"),
+					optionalLong(quota, "usageInDriveTrash"));
 		} catch (RuntimeException e) {
 			throw new IOException("Unreadable storage quota from Google Drive", e);
 		}
+	}
+
+	private static OptionalLong optionalLong(JsonObject json, String key) {
+		String raw = string(json, key);
+		return raw == null ? OptionalLong.empty() : OptionalLong.of(Long.parseLong(raw));
+	}
+
+	private static long parseSize(JsonObject file) {
+		String raw = string(file, "size");
+		return raw == null ? 0L : Long.parseLong(raw);
 	}
 
 	@Override
@@ -177,11 +198,25 @@ public final class DriveCloudStore implements CloudStore {
 	 * {@code backups/}. Leftover incoming files from an earlier failed attempt are deleted first.
 	 */
 	@Override
-	public Backup replaceCurrentSave(String worldId, Path zip, WorldMetadata next, BackupLabel previous, LongConsumer bytesSent) throws IOException {
-		JsonObject old = currentSave(worldId).orElseThrow(() -> new IOException("World " + worldId + " has no Current Save to replace"));
+	public long deleteLeftoverIncoming(String worldId) throws IOException {
+		long deletedBytes = 0L;
 		for (JsonObject leftover : search("'" + worldId + "' in parents and " + tagged("incoming"))) {
-			drive.delete(string(leftover, "id"));
+			long size = parseSize(leftover);
+			try {
+				drive.delete(string(leftover, "id"));
+				deletedBytes += size;
+			} catch (FileNotFoundException ignored) {
+				deletedBytes += size;
+			}
 		}
+		return deletedBytes;
+	}
+
+	@Override
+	public ReplaceResult replaceCurrentSave(String worldId, Path zip, WorldMetadata next, BackupLabel previous,
+			BackupLabel unmergedFallback, LongConsumer bytesSent) throws IOException {
+		JsonObject old = currentSave(worldId).orElseThrow(() -> new IOException("World " + worldId + " has no Current Save to replace"));
+		deleteLeftoverIncoming(worldId);
 
 		JsonObject incoming = new JsonObject();
 		incoming.addProperty("name", "incoming.zip");
@@ -190,9 +225,15 @@ public final class DriveCloudStore implements CloudStore {
 		String newId = string(drive.uploadNewFile(incoming, zip, bytesSent), "id");
 		if (newId == null) throw new IOException("Drive didn't say where the upload went");
 
-		drive.patchJson(API + "/files/" + newId + "?fields=id", currentFile(next));
-		moveOldCurrentSavesToBackups(worldId, newId, string(old, "id"), previous);
-		return new Backup(string(old, "id"), previous);
+		Optional<JsonObject> nowCurrent = currentSave(worldId);
+		if (nowCurrent.isPresent() && revisionNumber(nowCurrent.get()) >= next.revision()) {
+			moveToBackups(worldId, newId, unmergedFallback);
+			return new ReplaceResult.KeptAsUnmergedBackup(new Backup(newId, unmergedFallback, Files.size(zip)));
+		}
+
+		drive.patchJson(api + "/files/" + newId + "?fields=id", currentFile(next));
+		moveOldCurrentSavesToBackups(worldId, newId, next.revision(), string(old, "id"), previous);
+		return new ReplaceResult.Replaced(new Backup(string(old, "id"), previous, parseSize(old)));
 	}
 
 	/**
@@ -207,19 +248,22 @@ public final class DriveCloudStore implements CloudStore {
 		file.add("appProperties", backupProperties(label));
 		String id = string(drive.uploadNewFile(file, zip, bytesSent), "id");
 		if (id == null) throw new IOException("Drive didn't say where the upload went");
-		return new Backup(id, label);
+		return new Backup(id, label, Files.size(zip));
 	}
 
 	@Override
 	public List<Backup> listBackups(String worldId) throws IOException {
-		Optional<String> backupsId = child(worldId, "backups");
-		if (backupsId.isEmpty()) return List.of();
+		List<JsonObject> folders = children(worldId, "backups");
+		if (folders.isEmpty()) return List.of();
 		List<Backup> backups = new ArrayList<>();
-		for (JsonObject file : search("'" + backupsId.get() + "' in parents and " + tagged("backup"))) {
-			try {
-				backups.add(new Backup(string(file, "id"), backupLabel(file.getAsJsonObject("appProperties"))));
-			} catch (RuntimeException e) {
-				throw new IOException("Unreadable Backup in world " + worldId, e);
+		for (JsonObject folder : folders) {
+			String backupsId = string(folder, "id");
+			for (JsonObject file : search("'" + backupsId + "' in parents and " + tagged("backup"))) {
+				try {
+					backups.add(new Backup(string(file, "id"), backupLabel(file.getAsJsonObject("appProperties")), parseSize(file)));
+				} catch (RuntimeException e) {
+					throw new IOException("Unreadable Backup in world " + worldId, e);
+				}
 			}
 		}
 		return backups;
@@ -233,23 +277,58 @@ public final class DriveCloudStore implements CloudStore {
 	@Override
 	public Backup restoreBackup(String worldId, String backupId, WorldMetadata next, BackupLabel previous) throws IOException {
 		JsonObject old = currentSave(worldId).orElseThrow(() -> new IOException("World " + worldId + " has no Current Save to replace"));
-		String backupsId = backupsFolder(worldId);
-		drive.patchJson(API + "/files/" + backupId + "?addParents=" + enc(worldId) + "&removeParents=" + enc(backupsId) + "&fields=id", currentFile(next));
-		moveOldCurrentSavesToBackups(worldId, backupId, string(old, "id"), previous);
-		return new Backup(string(old, "id"), previous);
+		if (revisionNumber(old) >= next.revision()) {
+			throw new IOException("Someone uploaded Revision " + revisionNumber(old) + " since, so this restore won't overwrite it");
+		}
+		JsonObject backupState = drive.getJson(api + "/files/" + backupId + "?fields=parents,appProperties");
+		List<String> currentParents = parentsOf(backupState);
+		List<String> removeParents = currentParents.stream().filter(id -> !id.equals(worldId)).toList();
+		String addParam = currentParents.contains(worldId) ? "" : "addParents=" + enc(worldId) + "&";
+		String removeParam = removeParents.isEmpty() ? "" : "removeParents=" + enc(String.join(",", removeParents)) + "&";
+		String patchUrl = api + "/files/" + backupId + "?" + addParam + removeParam + "fields=id";
+		try {
+			drive.patchJson(patchUrl, currentFile(next));
+		} catch (IOException patchFailure) {
+			boolean promoted = false;
+			try {
+				JsonObject actual = drive.getJson(api + "/files/" + backupId + "?fields=parents,appProperties");
+				List<String> actualParents = parentsOf(actual);
+				JsonObject props = actual.getAsJsonObject("appProperties");
+				promoted = actualParents.contains(worldId)
+						&& removeParents.stream().noneMatch(actualParents::contains)
+						&& props != null
+						&& "current".equals(string(props, "t"))
+						&& !props.has("uh") && !props.has("un") && !props.has("us")
+						&& revisionOf(actual).equals(Optional.of(next));
+			} catch (IOException | RuntimeException verifyFailure) {
+				patchFailure.addSuppressed(verifyFailure);
+			}
+			if (!promoted) throw patchFailure;
+		}
+		moveOldCurrentSavesToBackups(worldId, backupId, next.revision(), string(old, "id"), previous);
+		return new Backup(string(old, "id"), previous, parseSize(old));
+	}
+
+	private static List<String> parentsOf(JsonObject file) {
+		JsonArray parents = file.getAsJsonArray("parents");
+		if (parents == null) return List.of();
+		List<String> ids = new ArrayList<>(parents.size());
+		for (JsonElement element : parents) ids.add(element.getAsString());
+		return ids;
 	}
 
 	/**
-	 * Moves every {@code t=current} file except {@code currentId} into {@code backups/}: the one that
-	 * was replaced ({@code replacedId}, labelled {@code replaced}), and any left over from an earlier
-	 * clean-up that failed (labelled by their own Revision). Best effort: the new Current Save is in
-	 * place already, so a failure only leaves an old file beside it until the next upload.
+	 * Moves every {@code t=current} file except {@code currentId} and any equal/newer Revision into
+	 * {@code backups/}: the one that was replaced ({@code replacedId}, labelled {@code replaced}), and
+	 * any left over from an earlier clean-up that failed (labelled by their own Revision). Best
+	 * effort: the new Current Save is in place already, so a failure only leaves an old file beside
+	 * it until the next upload.
 	 */
-	private void moveOldCurrentSavesToBackups(String worldId, String currentId, String replacedId, BackupLabel replaced) {
+	private void moveOldCurrentSavesToBackups(String worldId, String currentId, int nextRevision, String replacedId, BackupLabel replaced) {
 		try {
 			for (JsonObject file : currentSaveFiles(worldId)) {
 				String id = string(file, "id");
-				if (id.equals(currentId)) continue;
+				if (id.equals(currentId) || revisionNumber(file) >= nextRevision) continue;
 				BackupLabel label = id.equals(replacedId) ? replaced
 						: revisionOf(file).map(metadata -> new BackupLabel(metadata.revision(), metadata.savedAt(), Optional.empty())).orElse(replaced);
 				moveToBackups(worldId, id, label);
@@ -261,10 +340,28 @@ public final class DriveCloudStore implements CloudStore {
 
 	/** Moves a file from the world folder into {@code backups/}, renamed and tagged as a Backup labelled {@code label}. */
 	private void moveToBackups(String worldId, String fileId, BackupLabel label) throws IOException {
+		String backupsId = backupsFolder(worldId);
 		JsonObject backup = new JsonObject();
 		backup.addProperty("name", backupFileName(label));
 		backup.add("appProperties", backupProperties(label));
-		drive.patchJson(API + "/files/" + fileId + "?addParents=" + enc(backupsFolder(worldId)) + "&removeParents=" + enc(worldId) + "&fields=id", backup);
+		try {
+			drive.patchJson(api + "/files/" + fileId + "?addParents=" + enc(backupsId) + "&removeParents=" + enc(worldId) + "&fields=id", backup);
+		} catch (IOException patchFailure) {
+			boolean moved = false;
+			try {
+				JsonObject actual = drive.getJson(api + "/files/" + fileId + "?fields=parents,appProperties");
+				List<String> actualParents = parentsOf(actual);
+				JsonObject props = actual.getAsJsonObject("appProperties");
+				moved = actualParents.contains(backupsId)
+						&& !actualParents.contains(worldId)
+						&& props != null
+						&& "backup".equals(string(props, "t"))
+						&& backupLabel(props).equals(label);
+			} catch (IOException | RuntimeException verifyFailure) {
+				patchFailure.addSuppressed(verifyFailure);
+			}
+			if (!moved) throw patchFailure;
+		}
 	}
 
 	/** {@code backup-r<Revision>-<savedAt>[-unmerged].zip}, with {@code :} made file-name safe. */
@@ -295,7 +392,11 @@ public final class DriveCloudStore implements CloudStore {
 
 	@Override
 	public void deleteBackup(String worldId, String backupId) throws IOException {
-		drive.delete(backupId);
+		try {
+			drive.delete(backupId);
+		} catch (FileNotFoundException ignored) {
+			// Already gone (e.g. a prior DELETE committed on Drive before its reply dropped).
+		}
 	}
 
 	/**
@@ -430,14 +531,21 @@ public final class DriveCloudStore implements CloudStore {
 
 	private synchronized String rootFolder() throws IOException {
 		if (rootId != null) return rootId;
-		List<JsonObject> found = search(tagged("root"));
+		List<JsonObject> found = new ArrayList<>(search(tagged("root")));
+		found.sort(OLDEST_FIRST);
 		rootId = found.isEmpty() ? string(createFolder(ROOT_NAME, null, "root"), "id") : string(found.getFirst(), "id");
 		return rootId;
 	}
 
 	private Optional<String> child(String parentId, String type) throws IOException {
-		List<JsonObject> found = search("'" + parentId + "' in parents and " + tagged(type));
+		List<JsonObject> found = children(parentId, type);
 		return found.isEmpty() ? Optional.empty() : Optional.of(string(found.getFirst(), "id"));
+	}
+
+	private List<JsonObject> children(String parentId, String type) throws IOException {
+		List<JsonObject> found = new ArrayList<>(search("'" + parentId + "' in parents and " + tagged(type)));
+		found.sort(OLDEST_FIRST);
+		return found;
 	}
 
 	private static String tagged(String type) {
@@ -448,7 +556,7 @@ public final class DriveCloudStore implements CloudStore {
 		List<JsonObject> files = new ArrayList<>();
 		String pageToken = null;
 		do {
-			String url = API + "/files?spaces=drive&pageSize=1000&orderBy=createdTime"
+			String url = api + "/files?spaces=drive&pageSize=1000&orderBy=createdTime"
 					+ "&fields=" + enc("nextPageToken,files(id,name,createdTime,appProperties,size)")
 					+ "&q=" + enc(query)
 					+ (pageToken == null ? "" : "&pageToken=" + enc(pageToken));

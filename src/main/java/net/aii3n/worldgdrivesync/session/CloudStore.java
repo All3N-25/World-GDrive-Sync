@@ -54,12 +54,14 @@ public interface CloudStore {
 	 * Stores {@code zip} as the world's new Current Save, carrying {@code next}, and moves the
 	 * previous Current Save into the world's Backups, labelled {@code previous}. The previous one
 	 * stays the Current Save until the new zip is fully stored, so a failed upload leaves the Current
-	 * Save and the Backups as they were.
+	 * Save and the Backups as they were. If an equal or newer Revision was committed meanwhile, the
+	 * upload is diverted into Backups labelled {@code unmergedFallback} instead.
 	 *
 	 * @param bytesSent told how many bytes of the zip have been sent so far
-	 * @return the Backup the previous Current Save became
+	 * @return whether the upload replaced the Current Save or was kept as an Unmerged Backup
 	 */
-	Backup replaceCurrentSave(String worldId, Path zip, WorldMetadata next, BackupLabel previous, LongConsumer bytesSent) throws IOException;
+	ReplaceResult replaceCurrentSave(String worldId, Path zip, WorldMetadata next, BackupLabel previous,
+			BackupLabel unmergedFallback, LongConsumer bytesSent) throws IOException;
 
 	/**
 	 * Stores {@code zip} straight into the world's Backups, labelled {@code label}, leaving the
@@ -83,6 +85,14 @@ public interface CloudStore {
 
 	/** Deletes one Backup for good. */
 	void deleteBackup(String worldId, String backupId) throws IOException;
+
+	/**
+	 * Deletes any leftover incoming upload files for {@code worldId} and returns total bytes
+	 * deleted.
+	 */
+	default long deleteLeftoverIncoming(String worldId) throws IOException {
+		return 0L;
+	}
 
 	/**
 	 * Saves the world's Current Save zip to {@code zip}, replacing that file.

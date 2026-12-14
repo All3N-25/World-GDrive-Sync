@@ -10,10 +10,12 @@ public final class ByteSize {
 	private ByteSize() {
 	}
 
-	/** "12.3 MB", or from 1 GB up "1.5 GB". */
+	/** "12.3 MB", or from 1 GB (including values that round to 1024.0 MB) up "1.0 GB". */
 	public static String format(long bytes) {
-		return bytes < GB
-				? String.format(Locale.ROOT, "%.1f MB", (double) bytes / MB)
-				: String.format(Locale.ROOT, "%.1f GB", (double) bytes / GB);
+		if (bytes < GB) {
+			String mb = String.format(Locale.ROOT, "%.1f", (double) bytes / MB);
+			if (!"1024.0".equals(mb)) return mb + " MB";
+		}
+		return String.format(Locale.ROOT, "%.1f GB", (double) bytes / GB);
 	}
 }

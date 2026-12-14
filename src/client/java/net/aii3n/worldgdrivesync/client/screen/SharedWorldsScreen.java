@@ -5,6 +5,7 @@ import net.aii3n.worldgdrivesync.client.SharedWorlds;
 import net.aii3n.worldgdrivesync.client.StorageMessages;
 import net.aii3n.worldgdrivesync.session.LaunchRetry;
 import net.aii3n.worldgdrivesync.session.SharedWorld;
+import net.aii3n.worldgdrivesync.session.StorageWarning;
 import net.aii3n.worldgdrivesync.session.WorldStatus;
 import net.minecraft.ChatFormatting;
 import net.minecraft.client.Minecraft;
@@ -28,7 +29,6 @@ import java.time.Instant;
 import java.util.Comparator;
 import java.util.List;
 import java.util.Optional;
-import java.util.OptionalLong;
 import java.util.function.Consumer;
 
 /**
@@ -52,8 +52,8 @@ public class SharedWorldsScreen extends Screen {
 	/** Null while loading. */
 	private @Nullable List<SharedWorld> worlds;
 	private @Nullable String loadError;
-	/** Google Drive's free space, if the list on screen found it nearly full. */
-	private OptionalLong nearlyFullFreeSpace = OptionalLong.empty();
+	/** Warning if the shared Google account was found nearly full when this list loaded. */
+	private Optional<StorageWarning> storageWarning = Optional.empty();
 	private int loadRequest;
 	/** {@link LaunchRetry#endedCount} when the latest list was asked for. */
 	private long endedCountAtRequest;
@@ -76,7 +76,7 @@ public class SharedWorldsScreen extends Screen {
 		if (!GoogleConnection.get().account().isConnected()) return;
 		worlds = null;
 		loadError = null;
-		nearlyFullFreeSpace = OptionalLong.empty();
+		storageWarning = Optional.empty();
 		load();
 		if (minecraft != null && width > 0) rebuildWidgets();
 	}
@@ -90,10 +90,10 @@ public class SharedWorldsScreen extends Screen {
 			if (request != loadRequest) return;
 			if (error != null) {
 				loadError = SharedWorlds.describe(error);
-				nearlyFullFreeSpace = OptionalLong.empty();
+				storageWarning = Optional.empty();
 			} else {
 				loadError = null;
-				nearlyFullFreeSpace = result.nearlyFullFreeSpace();
+				storageWarning = result.storageWarning();
 				endedCountOfList = endedCount;
 				worlds = result.worlds().stream().sorted(Comparator.comparing(SharedWorld::name, String.CASE_INSENSITIVE_ORDER)).toList();
 			}
@@ -158,9 +158,9 @@ public class SharedWorldsScreen extends Screen {
 		positionGear();
 	}
 
-	/** The title, with a warning line under it while Google Drive is nearly full. */
+	/** The title, with a warning line under it while the shared Google account is nearly full. */
 	private void addHeader() {
-		if (nearlyFullFreeSpace.isEmpty()) {
+		if (storageWarning.isEmpty()) {
 			layout.addTitleHeader(TITLE, font);
 			return;
 		}
@@ -168,7 +168,7 @@ public class SharedWorldsScreen extends Screen {
 		header.defaultCellSetting().alignHorizontallyCenter();
 		header.addChild(new StringWidget(TITLE, font));
 		header.addChild(new StringWidget(
-				StorageMessages.nearlyFull(nearlyFullFreeSpace.getAsLong()).copy().withStyle(ChatFormatting.YELLOW), font));
+				StorageMessages.nearlyFull(storageWarning.get()).copy().withStyle(ChatFormatting.YELLOW), font));
 	}
 
 	private MultiLineTextWidget text(Component message) {

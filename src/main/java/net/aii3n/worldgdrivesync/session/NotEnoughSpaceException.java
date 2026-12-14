@@ -9,13 +9,19 @@ public final class NotEnoughSpaceException extends IOException {
 	private final String worldName;
 	private final long needed;
 	private final Long free;
+	private final boolean otherAccountUsage;
 
 	NotEnoughSpaceException(String worldName, long needed, OptionalLong free, Throwable cause) {
+		this(worldName, needed, free, false, cause);
+	}
+
+	NotEnoughSpaceException(String worldName, long needed, OptionalLong free, boolean otherAccountUsage, Throwable cause) {
 		// For the log. What the player is told is worded in the language file only.
 		super("No room for " + worldName + " (" + needed + " bytes, free: " + free + ")", cause);
 		this.worldName = worldName;
 		this.needed = needed;
 		this.free = free.isPresent() ? free.getAsLong() : null;
+		this.otherAccountUsage = otherAccountUsage;
 	}
 
 	/** This failure, if {@code failure} is one or was caused by one. */
@@ -39,5 +45,10 @@ public final class NotEnoughSpaceException extends IOException {
 	/** The account's free space in bytes, if it could be told. */
 	public OptionalLong free() {
 		return free == null ? OptionalLong.empty() : OptionalLong.of(free);
+	}
+
+	/** Whether storage outside active Drive files (Drive Trash, Gmail, or Photos) contributed to usage. */
+	public boolean otherAccountUsage() {
+		return otherAccountUsage;
 	}
 }

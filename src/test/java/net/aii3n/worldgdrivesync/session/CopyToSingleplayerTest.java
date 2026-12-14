@@ -8,6 +8,9 @@ import org.junit.jupiter.api.io.TempDir;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.AccessDeniedException;
+import java.nio.file.DirectoryNotEmptyException;
+import java.nio.file.FileAlreadyExistsException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
@@ -332,12 +335,10 @@ class CopyToSingleplayerTest {
 					throw new IOException("corrupt level.dat");
 				}, ProgressListener.NONE));
 
-		// 3. Move failure that creates a partial destination folder.
+		// 3. Generic move failure leaves singleplayerDirectory clean and staging deleted.
 		SessionCoordinator failingMove = new SessionCoordinator(cloud, clock, sharedsaves, ALICE, () -> Settings.DEFAULTS,
 				(from, to) -> {
-					Files.createDirectories(to);
-					Files.writeString(to.resolve("partial.txt"), "half-moved");
-					throw new IOException("cross-device move failed");
+					throw new IOException("move failed");
 				});
 		assertThrows(IOException.class, () -> failingMove.copyToSingleplayer(
 				shared.id(), new CopySource.CurrentSave(1), "Will Fail Move", singleplayerDirectory,
@@ -351,6 +352,91 @@ class CopyToSingleplayerTest {
 		}
 		assertEquals("chunks", Files.readString(alices.folder().resolve("region/r.0.0.mca")));
 		assertEquals("keep me", Files.readString(alices.folder().resolve("DistantHorizons.sqlite")));
+	}
+
+	@Test
+	void stagingOccursInsideSingleplayerDirectoryAndPreExistingWorldsSurviveMoveErrors() throws Exception {
+		SharedWorld shared = coordinator().share(singleplayerWorld("Survival"), "Survival", ProgressListener.NONE);
+
+		// 1. Staging folder lives inside singleplayerDirectory (same volume as destination).
+		List<Path> moveSources = new ArrayList<>();
+		SessionCoordinator recording = new SessionCoordinator(cloud, clock, sharedsaves, ALICE, () -> Settings.DEFAULTS,
+				(from, to) -> {
+					moveSources.add(from.getParent());
+					Files.move(from, to);
+				});
+		recording.copyToSingleplayer(shared.id(), new CopySource.CurrentSave(1), "Survival",
+				singleplayerDirectory, (folder, name) -> {}, ProgressListener.NONE);
+		assertEquals(List.of(singleplayerDirectory), moveSources);
+
+		// 2. DirectoryNotEmptyException during move must preserve the existing world and advance suffix.
+		SessionCoordinator collisionOnFirst = new SessionCoordinator(cloud, clock, sharedsaves, ALICE, () -> Settings.DEFAULTS,
+				(from, to) -> {
+					if (to.getFileName().toString().equals("Raced")) {
+						write(to.resolve("level.dat"), "existing singleplayer world");
+						throw new DirectoryNotEmptyException(to.toString());
+					}
+					Files.move(from, to);
+				});
+		SingleplayerCopy advanced = collisionOnFirst.copyToSingleplayer(shared.id(), new CopySource.CurrentSave(1), "Raced",
+				singleplayerDirectory, (folder, name) -> {}, ProgressListener.NONE);
+		assertEquals(singleplayerDirectory.resolve("Raced (1)"), advanced.folder());
+		assertEquals("existing singleplayer world", Files.readString(singleplayerDirectory.resolve("Raced/level.dat")));
+
+		// 3. AccessDeniedException with an existing world at destination must never delete it.
+		SessionCoordinator accessDenied = new SessionCoordinator(cloud, clock, sharedsaves, ALICE, () -> Settings.DEFAULTS,
+				(from, to) -> {
+					write(to.resolve("level.dat"), "protected existing world");
+					throw new AccessDeniedException(to.toString());
+				});
+		assertThrows(AccessDeniedException.class, () -> accessDenied.copyToSingleplayer(
+				shared.id(), new CopySource.CurrentSave(1), "Protected", singleplayerDirectory,
+				(folder, name) -> {}, ProgressListener.NONE));
+		assertEquals("protected existing world", Files.readString(singleplayerDirectory.resolve("Protected/level.dat")));
+
+		// 4. Generic IOException on move must never delete a pre-existing folder lacking level.dat.
+		SessionCoordinator genericIoError = new SessionCoordinator(cloud, clock, sharedsaves, ALICE, () -> Settings.DEFAULTS,
+				(from, to) -> {
+					write(to.resolve("notes.txt"), "important folder without level.dat");
+					throw new IOException("simulated failure");
+				});
+		assertThrows(IOException.class, () -> genericIoError.copyToSingleplayer(
+				shared.id(), new CopySource.CurrentSave(1), "NoLevelDat", singleplayerDirectory,
+				(folder, name) -> {}, ProgressListener.NONE));
+		assertEquals("important folder without level.dat", Files.readString(singleplayerDirectory.resolve("NoLevelDat/notes.txt")));
+
+		// 5. FileAlreadyExistsException advances suffix without touching the existing folder.
+		SessionCoordinator alreadyExists = new SessionCoordinator(cloud, clock, sharedsaves, ALICE, () -> Settings.DEFAULTS,
+				(from, to) -> {
+					if (to.getFileName().toString().equals("Taken")) {
+						write(to.resolve("notes.txt"), "keep me");
+						throw new FileAlreadyExistsException(to.toString());
+					}
+					Files.move(from, to);
+				});
+		SingleplayerCopy takenCopy = alreadyExists.copyToSingleplayer(shared.id(), new CopySource.CurrentSave(1), "Taken",
+				singleplayerDirectory, (folder, name) -> {}, ProgressListener.NONE);
+		assertEquals(singleplayerDirectory.resolve("Taken (1)"), takenCopy.folder());
+		assertEquals("keep me", Files.readString(singleplayerDirectory.resolve("Taken/notes.txt")));
+
+		// 6. DirectoryNotEmptyException when destination does not exist rethrows immediately.
+		SessionCoordinator nonExistingNotEmpty = new SessionCoordinator(cloud, clock, sharedsaves, ALICE, () -> Settings.DEFAULTS,
+				(from, to) -> {
+					throw new DirectoryNotEmptyException(to.toString());
+				});
+		assertThrows(DirectoryNotEmptyException.class, () -> nonExistingNotEmpty.copyToSingleplayer(
+				shared.id(), new CopySource.CurrentSave(1), "NonExisting", singleplayerDirectory,
+				(folder, name) -> {}, ProgressListener.NONE));
+
+		// 7. Suffix collision retries are capped at 10 races.
+		SessionCoordinator infiniteRace = new SessionCoordinator(cloud, clock, sharedsaves, ALICE, () -> Settings.DEFAULTS,
+				(from, to) -> {
+					write(to.resolve("level.dat"), "raced");
+					throw new FileAlreadyExistsException(to.toString());
+				});
+		assertThrows(FileAlreadyExistsException.class, () -> infiniteRace.copyToSingleplayer(
+				shared.id(), new CopySource.CurrentSave(1), "EndlessRace", singleplayerDirectory,
+				(folder, name) -> {}, ProgressListener.NONE));
 	}
 
 	@Test

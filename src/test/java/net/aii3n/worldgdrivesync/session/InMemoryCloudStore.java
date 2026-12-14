@@ -36,6 +36,10 @@ final class InMemoryCloudStore implements CloudStore {
 	private boolean dropConnectionAfterNextReplace;
 	private boolean storeNextLockTwice;
 	private StorageQuota quota = new StorageQuota(OptionalLong.empty(), 0);
+	private boolean trackLaggedQuota;
+	private long quotaLimit;
+	private long reportedUsage;
+	private long externalUsage;
 	private boolean failQuotaReads;
 	private boolean refuseUploadsAsFull;
 	private boolean full;
@@ -79,6 +83,7 @@ final class InMemoryCloudStore implements CloudStore {
 		final List<Lock> locks = new ArrayList<>();
 		final Map<String, StoredBackup> backups = new LinkedHashMap<>();
 		final List<CurrentSave> history = new ArrayList<>();
+		long leftoverIncomingBytes;
 
 		Folder(String name) {
 			this.name = name;
@@ -145,23 +150,33 @@ final class InMemoryCloudStore implements CloudStore {
 	@Override
 	public synchronized void uploadCurrentSave(String worldId, Path zip, WorldMetadata metadata, LongConsumer bytesSent) throws IOException {
 		Folder folder = folder(worldId);
-		folder.currentSave = send(zip, bytesSent);
+		byte[] bytes = send(zip, bytesSent);
+		if (trackLaggedQuota) reportedUsage += bytes.length;
+		folder.currentSave = bytes;
 		folder.metadata = metadata;
 		recordCurrentSave(folder, Change.SHARED);
 	}
 
 	@Override
-	public Backup replaceCurrentSave(String worldId, Path zip, WorldMetadata next, BackupLabel previous, LongConsumer bytesSent) throws IOException {
+	public ReplaceResult replaceCurrentSave(String worldId, Path zip, WorldMetadata next, BackupLabel previous,
+			BackupLabel unmergedFallback, LongConsumer bytesSent) throws IOException {
 		// Outside the monitor, so a hook that blocks (a slow upload) doesn't hold up other calls.
 		runHook(Call.REPLACE);
-		return storeReplacement(worldId, zip, next, previous, bytesSent);
+		return storeReplacement(worldId, zip, next, previous, unmergedFallback, bytesSent);
 	}
 
-	private synchronized Backup storeReplacement(String worldId, Path zip, WorldMetadata next, BackupLabel previous, LongConsumer bytesSent) throws IOException {
+	private synchronized ReplaceResult storeReplacement(String worldId, Path zip, WorldMetadata next, BackupLabel previous,
+			BackupLabel unmergedFallback, LongConsumer bytesSent) throws IOException {
 		Folder folder = folder(worldId);
 		if (folder.currentSave == null) throw new IOException("No Current Save in " + worldId + " to replace");
 		byte[] bytes = send(zip, bytesSent);
-		Backup backup = new Backup("backup-" + nextId++, previous);
+		if (trackLaggedQuota) reportedUsage += bytes.length;
+		if (folder.metadata != null && folder.metadata.revision() >= next.revision()) {
+			Backup unmerged = new Backup("backup-" + nextId++, unmergedFallback, bytes.length);
+			folder.backups.put(unmerged.id(), new StoredBackup(unmerged, bytes));
+			return new ReplaceResult.KeptAsUnmergedBackup(unmerged);
+		}
+		Backup backup = new Backup("backup-" + nextId++, previous, folder.currentSave.length);
 		folder.backups.put(backup.id(), new StoredBackup(backup, folder.currentSave));
 		folder.currentSave = bytes;
 		folder.metadata = next;
@@ -171,14 +186,15 @@ final class InMemoryCloudStore implements CloudStore {
 			afterAnswerLost.run();
 			throw new IOException("Connection dropped before the answer arrived (simulated)");
 		}
-		return backup;
+		return new ReplaceResult.Replaced(backup);
 	}
 
 	@Override
 	public synchronized Backup uploadBackup(String worldId, Path zip, BackupLabel label, LongConsumer bytesSent) throws IOException {
 		Folder folder = folder(worldId);
 		byte[] bytes = send(zip, bytesSent);
-		Backup backup = new Backup("backup-" + nextId++, label);
+		if (trackLaggedQuota) reportedUsage += bytes.length;
+		Backup backup = new Backup("backup-" + nextId++, label, bytes.length);
 		folder.backups.put(backup.id(), new StoredBackup(backup, bytes));
 		return backup;
 	}
@@ -193,9 +209,12 @@ final class InMemoryCloudStore implements CloudStore {
 		runHook(Call.RESTORE);
 		Folder folder = folder(worldId);
 		if (folder.currentSave == null) throw new IOException("No Current Save in " + worldId + " to replace");
+		if (folder.metadata != null && folder.metadata.revision() >= next.revision()) {
+			throw new IOException("Someone uploaded Revision " + folder.metadata.revision() + " since, so this restore won't overwrite it");
+		}
 		StoredBackup chosen = folder.backups.remove(backupId);
 		if (chosen == null) throw new IOException("No such Backup: " + backupId);
-		Backup backup = new Backup("backup-" + nextId++, previous);
+		Backup backup = new Backup("backup-" + nextId++, previous, folder.currentSave.length);
 		folder.backups.put(backup.id(), new StoredBackup(backup, folder.currentSave));
 		folder.currentSave = chosen.zip();
 		folder.metadata = next;
@@ -206,7 +225,7 @@ final class InMemoryCloudStore implements CloudStore {
 	@Override
 	public synchronized void deleteBackup(String worldId, String backupId) throws IOException {
 		if (failBackupDeletes) throw new IOException("Network down (simulated)");
-		if (folder(worldId).backups.remove(backupId) == null) throw new IOException("No such Backup: " + backupId);
+		folder(worldId).backups.remove(backupId);
 	}
 
 	/** "Sends" a zip in small chunks, failing partway when uploads are set to fail. */
@@ -308,7 +327,10 @@ final class InMemoryCloudStore implements CloudStore {
 	@Override
 	public synchronized StorageQuota storageQuota() throws IOException {
 		if (failQuotaReads) throw new IOException("Network down (simulated)");
-		return quota;
+		if (!trackLaggedQuota) return quota;
+		long driveUsage = Math.max(0L, reportedUsage - externalUsage);
+		return new StorageQuota(OptionalLong.of(quotaLimit), reportedUsage,
+				OptionalLong.of(driveUsage), OptionalLong.of(0L));
 	}
 
 	@Override
@@ -319,14 +341,71 @@ final class InMemoryCloudStore implements CloudStore {
 
 	// --- Test controls and inspection ---
 
+	@Override
+	public synchronized long deleteLeftoverIncoming(String worldId) throws IOException {
+		Folder folder = folder(worldId);
+		long deleted = folder.leftoverIncomingBytes;
+		folder.leftoverIncomingBytes = 0;
+		return deleted;
+	}
+
+	/** Configures quota directly (e.g., to test non-Drive Gmail/Photos/Trash usage). */
+	synchronized void setQuota(StorageQuota quota) {
+		trackLaggedQuota = false;
+		this.quota = quota;
+	}
+
+	/** Seeds a leftover {@code incoming.zip} consuming {@code bytes} in Drive quota. */
+	synchronized void seedLeftoverIncoming(String worldId, long bytes) throws IOException {
+		folder(worldId).leftoverIncomingBytes = bytes;
+		if (trackLaggedQuota) reportedUsage += bytes;
+	}
 	/** The account has a storage limit with this much of it left, however much is stored here. */
 	synchronized void setFreeSpace(long bytes) {
+		trackLaggedQuota = false;
 		quota = new StorageQuota(OptionalLong.of(bytes), 0);
 	}
 
 	/** The account's storage is unlimited again, as it starts out. */
 	synchronized void unlimitedSpace() {
+		trackLaggedQuota = false;
 		quota = new StorageQuota(OptionalLong.empty(), 0);
+	}
+
+	/**
+	 * Configures a storage limit where uploads add to reported usage immediately, while permanent
+	 * backup deletions lag and do not reduce {@link #storageQuota()} until {@link #reconcileDeletedQuota()}.
+	 */
+	synchronized void setLimitWithLaggedDeletes(long limitBytes) {
+		trackLaggedQuota = true;
+		quotaLimit = limitBytes;
+		externalUsage = 0L;
+		reportedUsage = actualStoredBytes();
+	}
+
+	/** Simulates Google Drive catching up with permanent deletions in {@code storageQuota.usage}. */
+	synchronized void reconcileDeletedQuota() {
+		if (trackLaggedQuota) reportedUsage = actualStoredBytes() + externalUsage;
+	}
+
+	/** Simulates external usage growth (e.g. Gmail/Photos) on the shared Google account. */
+	synchronized void addExternalUsage(long bytes) {
+		if (trackLaggedQuota) {
+			externalUsage += bytes;
+			reportedUsage += bytes;
+		}
+	}
+
+	private long actualStoredBytes() {
+		long total = 0;
+		for (Folder folder : worlds.values()) {
+			if (folder.currentSave != null) total += folder.currentSave.length;
+			total += folder.leftoverIncomingBytes;
+			for (StoredBackup backup : folder.backups.values()) {
+				total += backup.zip().length;
+			}
+		}
+		return total;
 	}
 
 	/** Runs {@code watcher} when a replacement has been stored but its answer is about to be lost. */
