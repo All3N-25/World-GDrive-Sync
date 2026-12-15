@@ -3,7 +3,6 @@ package net.aii3n.worldgdrivesync.client;
 import net.aii3n.worldgdrivesync.WorldGDriveSync;
 import net.aii3n.worldgdrivesync.drive.DriveCloudStore;
 import net.aii3n.worldgdrivesync.settings.SettingsFile;
-import com.google.common.base.Suppliers;
 import net.aii3n.worldgdrivesync.session.CoordinatorRunner;
 import net.aii3n.worldgdrivesync.session.CoordinatorRunner.CoordinatorTask;
 import net.aii3n.worldgdrivesync.session.LaunchRetry;
@@ -19,7 +18,6 @@ import org.jspecify.annotations.Nullable;
 import java.nio.file.Path;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
-import java.util.function.Supplier;
 
 /**
  * The game's session coordinator, wired to Google Drive, the system clock and
@@ -30,30 +28,25 @@ import java.util.function.Supplier;
 public final class SharedWorlds {
 	private static @Nullable SharedWorlds instance;
 
-	private final Supplier<SessionCoordinator> coordinator;
+	private final Object coordinatorLock = new Object();
+	private final Path localCopies;
+	private volatile @Nullable SessionCoordinator coordinatorInstance;
+	private volatile @Nullable DriveCloudStore cloudStore;
 	private final SettingsFile settings;
 	private final CoordinatorRunner runner;
 	private final LaunchRetry launchRetry = new LaunchRetry();
 
-	private SharedWorlds(Supplier<SessionCoordinator> coordinator, SettingsFile settings) {
-		this.coordinator = coordinator;
+	private SharedWorlds(Path localCopies, SettingsFile settings) {
+		this.localCopies = localCopies;
 		this.settings = settings;
-		this.runner = new CoordinatorRunner(coordinator);
+		this.runner = new CoordinatorRunner(this::coordinator);
 	}
 
 	static void init() {
 		Path localCopies = FabricLoader.getInstance().getGameDir().resolve("sharedsaves");
 		SettingsFile settings = new SettingsFile(
 				FabricLoader.getInstance().getConfigDir().resolve(WorldGDriveSync.MOD_ID).resolve("settings.properties"));
-		// Built on first use: the signed-in Minecraft profile isn't guaranteed to exist during mod init.
-		instance = new SharedWorlds(Suppliers.memoize(() -> {
-			Minecraft minecraft = Minecraft.getInstance();
-			User user = minecraft.getUser();
-			SessionCoordinator created = new SessionCoordinator(new DriveCloudStore(GoogleConnection.get().account()), SessionClock.system(),
-					localCopies, new Player(user.getProfileId().toString(), user.getName()), settings::current);
-			created.whenNearlyFullWarning(warning -> minecraft.execute(() -> StorageMessages.showNearlyFullToast(minecraft, warning)));
-			return created;
-		}), settings);
+		instance = new SharedWorlds(localCopies, settings);
 	}
 
 	/** The player's settings, saved in the mod's config folder. */
@@ -66,12 +59,41 @@ public final class SharedWorlds {
 		return instance;
 	}
 
+	/** Clears cached Drive/coordinator account state after Google disconnect or account switch. */
+	public static void resetAccountStateIfInitialized() {
+		SharedWorlds current = instance;
+		if (current != null) current.resetAccountState();
+	}
+
+	private void resetAccountState() {
+		DriveCloudStore store = cloudStore;
+		if (store != null) store.resetRootFolder();
+		SessionCoordinator existing = coordinatorInstance;
+		if (existing != null) existing.resetAccountState();
+		else SessionCoordinator.clearPersistedLocksToRelease(localCopies);
+	}
+
 	/**
 	 * The coordinator itself, for the few calls made off the network thread (Heartbeats, which must
 	 * not wait behind a long upload). Blocks; never call it on the render thread.
 	 */
 	SessionCoordinator coordinator() {
-		return coordinator.get();
+		SessionCoordinator current = coordinatorInstance;
+		if (current != null) return current;
+		synchronized (coordinatorLock) {
+			if (coordinatorInstance == null) {
+				// Built on first use: the signed-in Minecraft profile isn't guaranteed to exist during mod init.
+				Minecraft minecraft = Minecraft.getInstance();
+				User user = minecraft.getUser();
+				DriveCloudStore store = new DriveCloudStore(GoogleConnection.get().account());
+				SessionCoordinator created = new SessionCoordinator(store, SessionClock.system(),
+						localCopies, new Player(user.getProfileId().toString(), user.getName()), settings::current);
+				created.whenNearlyFullWarning(warning -> minecraft.execute(() -> StorageMessages.showNearlyFullToast(minecraft, warning)));
+				cloudStore = store;
+				coordinatorInstance = created;
+			}
+			return coordinatorInstance;
+		}
 	}
 
 	/** The background threads coordinator calls run on. */

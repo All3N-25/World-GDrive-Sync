@@ -11,6 +11,7 @@ import net.fabricmc.loader.api.FabricLoader;
 import org.jspecify.annotations.Nullable;
 
 import java.util.concurrent.CancellationException;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 
 /**
@@ -73,6 +74,8 @@ public final class GoogleConnection {
 					lastError = cause.getMessage();
 					WorldGDriveSync.LOGGER.warn("Google sign-in failed", cause);
 				}
+			} else {
+				SharedWorlds.resetAccountStateIfInitialized();
 			}
 		}, Minecraft.getInstance());
 		return started;
@@ -84,7 +87,9 @@ public final class GoogleConnection {
 
 	public void disconnect() {
 		lastError = null;
-		account.disconnect().exceptionally(error -> {
+		CompletableFuture<Void> revoke = account.disconnect();
+		SharedWorlds.resetAccountStateIfInitialized();
+		revoke.exceptionally(error -> {
 			WorldGDriveSync.LOGGER.warn("Couldn't fully disconnect the Google account", error);
 			return null;
 		});

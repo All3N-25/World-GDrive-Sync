@@ -1,7 +1,10 @@
 package net.aii3n.worldgdrivesync.session;
 
+import net.aii3n.worldgdrivesync.io.AtomicFile;
+
 import java.io.IOException;
 import java.io.UncheckedIOException;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.DirectoryNotEmptyException;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
@@ -10,9 +13,11 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.UUID;
 import java.util.stream.Stream;
 
@@ -30,6 +35,7 @@ final class LocalCopyFolders {
 	private static final String TRASH_PREFIX = STAGING_PREFIX + "trash-";
 	/** Where swaps used to move the old copy, inside a {@code .wgds-*} folder: its world isn't known. */
 	private static final String UNKNOWN_WORLDS_COPY = "old";
+	private static final String LOCKS_TO_RELEASE_FILE = STAGING_PREFIX + "locks-to-release";
 	private static final System.Logger LOGGER = System.getLogger(LocalCopyFolders.class.getName());
 
 	private final Path directory;
@@ -97,6 +103,7 @@ final class LocalCopyFolders {
 		Map<String, List<MovedAside>> movedAside = new HashMap<>();
 		for (Path leftover : leftovers) {
 			String name = leftover.getFileName().toString();
+			if (name.equals(LOCKS_TO_RELEASE_FILE)) continue;
 			if (name.startsWith(ASIDE_PREFIX) && Files.isDirectory(leftover)) {
 				findMovedAside(leftover, movedAside);
 			} else if (name.startsWith(TRASH_PREFIX) || !Files.isDirectory(leftover.resolve(UNKNOWN_WORLDS_COPY))) {
@@ -104,6 +111,45 @@ final class LocalCopyFolders {
 			}
 		}
 		movedAside.forEach(this::restoreOrDiscard);
+	}
+
+	Set<String> readLocksToRelease() {
+		Path file = directory.resolve(LOCKS_TO_RELEASE_FILE);
+		if (!Files.isRegularFile(file)) return Set.of();
+		try {
+			Set<String> ids = new LinkedHashSet<>();
+			for (String line : Files.readAllLines(file, StandardCharsets.UTF_8)) {
+				String trimmed = line.trim();
+				if (!trimmed.isEmpty()) ids.add(trimmed);
+			}
+			return Set.copyOf(ids);
+		} catch (IOException e) {
+			LOGGER.log(System.Logger.Level.WARNING, "Couldn't read pending Lock releases from " + file, e);
+			return Set.of();
+		}
+	}
+
+	static void clearPersistedLocksToRelease(Path directory) {
+		try {
+			Files.deleteIfExists(directory.resolve(LOCKS_TO_RELEASE_FILE));
+		} catch (IOException e) {
+			LOGGER.log(System.Logger.Level.WARNING, "Couldn't clear pending Lock releases in " + directory, e);
+		}
+	}
+
+	void writeLocksToRelease(Set<String> worldIds) throws IOException {
+		Path file = directory.resolve(LOCKS_TO_RELEASE_FILE);
+		if (worldIds.isEmpty()) {
+			Files.deleteIfExists(file);
+			return;
+		}
+		List<String> sorted = worldIds.stream().sorted().toList();
+		AtomicFile.write(file, out -> {
+			for (String id : sorted) {
+				out.write(id);
+				out.write('\n');
+			}
+		});
 	}
 
 	/** An old Local Copy a swap moved aside, with the Revision its record says it is. */

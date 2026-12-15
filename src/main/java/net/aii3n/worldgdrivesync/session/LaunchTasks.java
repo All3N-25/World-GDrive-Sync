@@ -37,6 +37,7 @@ public final class LaunchTasks {
 		});
 		if (!accountConnected) return cleanUp;
 		CompletableFuture<Void> retried = runner.<Void>run(coordinator -> {
+			coordinator.releasePendingLocks();
 			retry.run(coordinator, report);
 			return null;
 		}).exceptionally(failure -> {

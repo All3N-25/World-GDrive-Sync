@@ -292,7 +292,16 @@ final class InMemoryCloudStore implements CloudStore {
 	public synchronized boolean refreshLock(String worldId, Lock lock) throws IOException {
 		runHook(Call.LOCK_WRITE);
 		if (failLockWrites) throw new IOException("Network down (simulated)");
-		return replaceOldest(folder(worldId).locks, lock);
+		List<Lock> locks = folder(worldId).locks;
+		for (int i = 0; i < locks.size(); i++) {
+			Lock existing = locks.get(i);
+			if (existing.hostId().equals(lock.hostId())) {
+				if (!existing.startedAt().equals(lock.startedAt())) return false;
+				locks.set(i, lock);
+				return true;
+			}
+		}
+		return false;
 	}
 
 	/** Puts {@code lock} in the place of its player's oldest Lock; false if they have none. */

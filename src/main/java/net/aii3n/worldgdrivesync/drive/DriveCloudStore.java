@@ -52,6 +52,8 @@ public final class DriveCloudStore implements CloudStore {
 	private static final String API = DriveHttp.API;
 	private static final String FOLDER = "application/vnd.google-apps.folder";
 	private static final String ROOT_NAME = "World GDrive Sync";
+	/** Drive caps each appProperties entry (key + value) at 124 UTF-8 bytes; key "un" uses 2 bytes. */
+	private static final int MAX_UN_BYTES = 122;
 	/** Earliest first by Drive's own createdTime; the file id breaks ties. */
 	private static final Comparator<JsonObject> OLDEST_FIRST = Comparator
 			.comparing((JsonObject f) -> Instant.parse(string(f, "createdTime"))).thenComparing(f -> string(f, "id"));
@@ -59,7 +61,10 @@ public final class DriveCloudStore implements CloudStore {
 
 	private final DriveHttp drive;
 	private final String api;
-	private volatile String rootId;
+	private volatile CachedRoot cachedRoot;
+
+	private record CachedRoot(long generation, String id) {
+	}
 
 	public DriveCloudStore(GoogleAccount account) {
 		this(new DriveHttp(account), API);
@@ -112,8 +117,19 @@ public final class DriveCloudStore implements CloudStore {
 
 	@Override
 	public CloudWorld createWorld(String name) throws IOException {
-		JsonObject folder = createFolder(name, rootFolder(), "world");
+		JsonObject folder;
+		try {
+			folder = createFolder(name, rootFolder(), "world");
+		} catch (FileNotFoundException staleRoot) {
+			resetRootFolder();
+			folder = createFolder(name, rootFolder(), "world");
+		}
 		return new CloudWorld(string(folder, "id"), string(folder, "name"));
+	}
+
+	/** Drops any cached Drive root folder id so the next call resolves it for the active account. */
+	public void resetRootFolder() {
+		cachedRoot = null;
 	}
 
 	/** Drive deletes a folder's contents with it. */
@@ -410,10 +426,32 @@ public final class DriveCloudStore implements CloudStore {
 		properties.addProperty("s", label.savedAt().toString());
 		label.unmerged().ifPresent(session -> {
 			properties.addProperty("uh", session.hostId());
-			properties.addProperty("un", session.hostName());
+			properties.addProperty("un", truncateUtf8(session.hostName(), MAX_UN_BYTES));
 			properties.addProperty("us", session.startedAt().toString());
 		});
 		return properties;
+	}
+
+	private static String truncateUtf8(String value, int maxBytes) {
+		if (value == null || maxBytes <= 0) return "";
+		if (value.length() * 3L <= maxBytes) return value;
+		StringBuilder out = new StringBuilder();
+		int used = 0;
+		for (int i = 0; i < value.length(); ) {
+			int cp = value.codePointAt(i);
+			int cpBytes = utf8Length(cp);
+			if (used + cpBytes > maxBytes) break;
+			out.appendCodePoint(cp);
+			used += cpBytes;
+			i += Character.charCount(cp);
+		}
+		return out.toString();
+	}
+
+	private static int utf8Length(int codePoint) {
+		if (codePoint <= 0x7F) return 1;
+		if (codePoint <= 0x7FF) return 2;
+		return codePoint <= 0xFFFF ? 3 : 4;
 	}
 
 	private static BackupLabel backupLabel(JsonObject properties) {
@@ -468,9 +506,15 @@ public final class DriveCloudStore implements CloudStore {
 		Optional<String> existing = lockFile(worldId, lock.hostId());
 		if (existing.isPresent()) {
 			updateLockFile(existing.get(), lock);
+			JsonObject propsPatch = new JsonObject();
+			JsonObject props = new JsonObject();
+			props.addProperty("s", lock.startedAt().toString());
+			propsPatch.add("appProperties", props);
+			drive.patchJson(api + "/files/" + existing.get() + "?fields=id", propsPatch);
 		} else {
 			JsonObject properties = tag("lock");
 			properties.addProperty("h", lock.hostId());
+			properties.addProperty("s", lock.startedAt().toString());
 			createSmallFile("lock-" + lock.hostId() + ".json", worldId, properties, "application/json", lockJson(lock));
 		}
 	}
@@ -478,10 +522,15 @@ public final class DriveCloudStore implements CloudStore {
 	/** Rewrites the Lock file's content by its file id, so a file deleted meanwhile is never re-created. */
 	@Override
 	public boolean refreshLock(String worldId, Lock lock) throws IOException {
-		Optional<String> existing = lockFile(worldId, lock.hostId());
+		Optional<JsonObject> existing = lockFiles(worldId, lock.hostId()).stream().min(OLDEST_FIRST);
 		if (existing.isEmpty()) return false;
+		JsonObject props = existing.get().getAsJsonObject("appProperties");
+		String storedStartedAt = props != null ? string(props, "s") : null;
+		if (storedStartedAt != null && !storedStartedAt.equals(lock.startedAt().toString())) {
+			return false;
+		}
 		try {
-			updateLockFile(existing.get(), lock);
+			updateLockFile(string(existing.get(), "id"), lock);
 			return true;
 		} catch (FileNotFoundException e) {
 			return false; // Deleted since the search: a friend Took Over.
@@ -530,11 +579,14 @@ public final class DriveCloudStore implements CloudStore {
 	// --- Drive helpers ---
 
 	private synchronized String rootFolder() throws IOException {
-		if (rootId != null) return rootId;
+		long generation = drive.accountGeneration();
+		CachedRoot current = cachedRoot;
+		if (current != null && current.generation() == generation) return current.id();
 		List<JsonObject> found = new ArrayList<>(search(tagged("root")));
 		found.sort(OLDEST_FIRST);
-		rootId = found.isEmpty() ? string(createFolder(ROOT_NAME, null, "root"), "id") : string(found.getFirst(), "id");
-		return rootId;
+		String id = found.isEmpty() ? string(createFolder(ROOT_NAME, null, "root"), "id") : string(found.getFirst(), "id");
+		cachedRoot = new CachedRoot(generation, id);
+		return id;
 	}
 
 	private Optional<String> child(String parentId, String type) throws IOException {
