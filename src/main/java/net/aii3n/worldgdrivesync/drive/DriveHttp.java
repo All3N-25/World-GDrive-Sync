@@ -186,7 +186,7 @@ final class DriveHttp {
 	}
 
 	/** Creates a small file with its metadata and content in one request. */
-	void createSmallFile(JsonObject metadata, String contentType, byte[] content) throws IOException {
+	JsonObject createSmallFile(JsonObject metadata, String contentType, byte[] content) throws IOException {
 		String boundary = "wgds-" + UUID.randomUUID();
 		ByteArrayOutputStream body = new ByteArrayOutputStream();
 		body.writeBytes(("--" + boundary + "\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n"
@@ -194,9 +194,9 @@ final class DriveHttp {
 		body.writeBytes(content);
 		body.writeBytes(("\r\n--" + boundary + "--").getBytes(StandardCharsets.UTF_8));
 		byte[] bytes = body.toByteArray();
-		send(token -> authorized(uploadApi + "/files?uploadType=multipart&fields=id", token)
+		return json(send(token -> authorized(uploadApi + "/files?uploadType=multipart&fields=id", token)
 				.header("Content-Type", "multipart/related; boundary=" + boundary)
-				.POST(HttpRequest.BodyPublishers.ofByteArray(bytes)));
+				.POST(HttpRequest.BodyPublishers.ofByteArray(bytes))));
 	}
 
 	/**
@@ -219,7 +219,12 @@ final class DriveHttp {
 
 	/** Streams a large file to {@code target}, reporting bytes as they arrive; retried from the start on transient failure. */
 	void downloadLargeFile(String fileId, Path target, BytesProgress progress) throws IOException {
-		long size = Long.parseLong(getJson(api + "/files/" + fileId + "?fields=size").get("size").getAsString());
+		downloadLargeFile(fileId, -1L, target, progress);
+	}
+
+	void downloadLargeFile(String fileId, long knownSize, Path target, BytesProgress progress) throws IOException {
+		long size = knownSize >= 0L ? knownSize
+				: Long.parseLong(getJson(api + "/files/" + fileId + "?fields=size").get("size").getAsString());
 		for (int attempt = 1; ; attempt++) {
 			try {
 				streamTo(fileId, target, size, progress);

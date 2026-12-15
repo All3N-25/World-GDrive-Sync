@@ -24,4 +24,13 @@ public final class DurationFormat {
 	public static String ago(Instant instant, Instant now) {
 		return format(Duration.between(instant, now)) + " ago";
 	}
+
+	/** Monotonic bucket that changes only when {@link #format} output changes for elapsed time. */
+	public static long displayBucket(Instant since, Instant now) {
+		long seconds = Math.max(0L, Duration.between(since, now).toSeconds());
+		if (seconds < 60L) return seconds;
+		long minutes = seconds / 60L;
+		if (minutes < 1440L) return 60L + minutes;
+		return 1500L + (minutes / 60L);
+	}
 }

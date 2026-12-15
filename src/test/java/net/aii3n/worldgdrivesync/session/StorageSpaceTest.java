@@ -334,29 +334,11 @@ class StorageSpaceTest {
 
 		long trueFree = size + size / 2;
 		cloud.setLimitWithLaggedDeletes(2 * size + trueFree);
-		CloudStore immediateDrive = new CloudStore() {
-			@Override public List<CloudWorld> listWorlds() throws IOException { return cloud.listWorlds(); }
-			@Override public CloudWorld createWorld(String name) throws IOException { return cloud.createWorld(name); }
-			@Override public void deleteWorld(String worldId) throws IOException { cloud.deleteWorld(worldId); }
-			@Override public Optional<WorldMetadata> readMetadata(String worldId) throws IOException { return cloud.readMetadata(worldId); }
-			@Override public long currentSaveSize(String worldId) throws IOException { return cloud.currentSaveSize(worldId); }
-			@Override public void uploadCurrentSave(String worldId, Path zip, WorldMetadata metadata, java.util.function.LongConsumer bytesSent) throws IOException { cloud.uploadCurrentSave(worldId, zip, metadata, bytesSent); }
-			@Override public ReplaceResult replaceCurrentSave(String worldId, Path zip, WorldMetadata next, BackupLabel previous, BackupLabel unmergedFallback, java.util.function.LongConsumer bytesSent) throws IOException { return cloud.replaceCurrentSave(worldId, zip, next, previous, unmergedFallback, bytesSent); }
-			@Override public Backup uploadBackup(String worldId, Path zip, BackupLabel label, java.util.function.LongConsumer bytesSent) throws IOException { return cloud.uploadBackup(worldId, zip, label, bytesSent); }
-			@Override public List<Backup> listBackups(String worldId) throws IOException { return cloud.listBackups(worldId); }
-			@Override public Backup restoreBackup(String worldId, String backupId, WorldMetadata next, BackupLabel previous) throws IOException { return cloud.restoreBackup(worldId, backupId, next, previous); }
+		CloudStore immediateDrive = new ForwardingCloudStore(cloud) {
 			@Override public void deleteBackup(String worldId, String backupId) throws IOException {
-				cloud.deleteBackup(worldId, backupId);
+				super.deleteBackup(worldId, backupId);
 				cloud.reconcileDeletedQuota();
 			}
-			@Override public long deleteLeftoverIncoming(String worldId) throws IOException { return cloud.deleteLeftoverIncoming(worldId); }
-			@Override public void downloadCurrentSave(String worldId, Path zip, BytesProgress progress) throws IOException { cloud.downloadCurrentSave(worldId, zip, progress); }
-			@Override public void downloadBackup(String worldId, String backupId, Path zip, BytesProgress progress) throws IOException { cloud.downloadBackup(worldId, backupId, zip, progress); }
-			@Override public List<Lock> readLocks(String worldId) throws IOException { return cloud.readLocks(worldId); }
-			@Override public void writeLock(String worldId, Lock lock) throws IOException { cloud.writeLock(worldId, lock); }
-			@Override public boolean refreshLock(String worldId, Lock lock) throws IOException { return cloud.refreshLock(worldId, lock); }
-			@Override public boolean deleteLock(String worldId, String hostId) throws IOException { return cloud.deleteLock(worldId, hostId); }
-			@Override public StorageQuota storageQuota() throws IOException { return cloud.storageQuota(); }
 		};
 
 		SessionCoordinator synced = new SessionCoordinator(immediateDrive, clock, sharedsaves, ALICE,
@@ -451,30 +433,12 @@ class StorageSpaceTest {
 		// Limit = 3*size + trueFree -> raw free = trueFree (< size), after cleanup+Rev 3 stored = 3*size -> true free = trueFree.
 		cloud.setLimitWithLaggedDeletes(3 * size + trueFree);
 		cloud.seedLeftoverIncoming(worldId, size);
-		CloudStore immediateCleanup = new CloudStore() {
-			@Override public List<CloudWorld> listWorlds() throws IOException { return cloud.listWorlds(); }
-			@Override public CloudWorld createWorld(String name) throws IOException { return cloud.createWorld(name); }
-			@Override public void deleteWorld(String worldId) throws IOException { cloud.deleteWorld(worldId); }
-			@Override public Optional<WorldMetadata> readMetadata(String worldId) throws IOException { return cloud.readMetadata(worldId); }
-			@Override public long currentSaveSize(String worldId) throws IOException { return cloud.currentSaveSize(worldId); }
-			@Override public void uploadCurrentSave(String worldId, Path zip, WorldMetadata metadata, java.util.function.LongConsumer bytesSent) throws IOException { cloud.uploadCurrentSave(worldId, zip, metadata, bytesSent); }
-			@Override public ReplaceResult replaceCurrentSave(String worldId, Path zip, WorldMetadata next, BackupLabel previous, BackupLabel unmergedFallback, java.util.function.LongConsumer bytesSent) throws IOException { return cloud.replaceCurrentSave(worldId, zip, next, previous, unmergedFallback, bytesSent); }
-			@Override public Backup uploadBackup(String worldId, Path zip, BackupLabel label, java.util.function.LongConsumer bytesSent) throws IOException { return cloud.uploadBackup(worldId, zip, label, bytesSent); }
-			@Override public List<Backup> listBackups(String worldId) throws IOException { return cloud.listBackups(worldId); }
-			@Override public Backup restoreBackup(String worldId, String backupId, WorldMetadata next, BackupLabel previous) throws IOException { return cloud.restoreBackup(worldId, backupId, next, previous); }
-			@Override public void deleteBackup(String worldId, String backupId) throws IOException { cloud.deleteBackup(worldId, backupId); }
+		CloudStore immediateCleanup = new ForwardingCloudStore(cloud) {
 			@Override public long deleteLeftoverIncoming(String worldId) throws IOException {
-				long deleted = cloud.deleteLeftoverIncoming(worldId);
+				long deleted = super.deleteLeftoverIncoming(worldId);
 				cloud.reconcileDeletedQuota();
 				return deleted;
 			}
-			@Override public void downloadCurrentSave(String worldId, Path zip, BytesProgress progress) throws IOException { cloud.downloadCurrentSave(worldId, zip, progress); }
-			@Override public void downloadBackup(String worldId, String backupId, Path zip, BytesProgress progress) throws IOException { cloud.downloadBackup(worldId, backupId, zip, progress); }
-			@Override public List<Lock> readLocks(String worldId) throws IOException { return cloud.readLocks(worldId); }
-			@Override public void writeLock(String worldId, Lock lock) throws IOException { cloud.writeLock(worldId, lock); }
-			@Override public boolean refreshLock(String worldId, Lock lock) throws IOException { return cloud.refreshLock(worldId, lock); }
-			@Override public boolean deleteLock(String worldId, String hostId) throws IOException { return cloud.deleteLock(worldId, hostId); }
-			@Override public StorageQuota storageQuota() throws IOException { return cloud.storageQuota(); }
 		};
 		SessionCoordinator immediate = new SessionCoordinator(immediateCleanup, clock, sharedsaves, ALICE);
 		List<Long> immediateWarnings = new ArrayList<>();

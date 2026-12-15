@@ -7,6 +7,7 @@ import java.time.Instant;
 import java.util.Locale;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
 
 class FormattingTest {
 	@Test
@@ -44,6 +45,29 @@ class FormattingTest {
 
 		ProgressErrorLayout tall = ProgressErrorLayout.place(240, 180);
 		assertTrueBelow(tall.buttonY(), 240 - 28);
+	}
+
+	@Test
+	void displayBucketGroupsSecondsMinutesAndHoursAtFormatBoundaries() {
+		Instant t0 = Instant.parse("2026-12-05T12:00:00Z");
+		assertEquals(DurationFormat.displayBucket(t0, t0.minusSeconds(30)),
+				DurationFormat.displayBucket(t0, t0.minusSeconds(1)));
+		assertEquals(DurationFormat.displayBucket(t0, t0.plusSeconds(45)),
+				DurationFormat.displayBucket(t0, t0.plusSeconds(45).plusMillis(900)));
+		assertNotEquals(DurationFormat.displayBucket(t0, t0.plusSeconds(45)),
+				DurationFormat.displayBucket(t0, t0.plusSeconds(46)));
+		assertEquals(DurationFormat.displayBucket(t0, t0.plusSeconds(59)),
+				DurationFormat.displayBucket(t0, t0.plusSeconds(59).plusMillis(500)));
+		assertNotEquals(DurationFormat.displayBucket(t0, t0.plusSeconds(59)),
+				DurationFormat.displayBucket(t0, t0.plusSeconds(60)));
+		assertEquals(DurationFormat.displayBucket(t0, t0.plus(Duration.ofMinutes(12)).plusSeconds(1)),
+				DurationFormat.displayBucket(t0, t0.plus(Duration.ofMinutes(12)).plusSeconds(59)));
+		assertNotEquals(DurationFormat.displayBucket(t0, t0.plus(Duration.ofMinutes(59)).plusSeconds(59)),
+				DurationFormat.displayBucket(t0, t0.plus(Duration.ofMinutes(60))));
+		assertEquals(DurationFormat.displayBucket(t0, t0.plus(Duration.ofHours(30)).plus(Duration.ofMinutes(5))),
+				DurationFormat.displayBucket(t0, t0.plus(Duration.ofHours(30)).plus(Duration.ofMinutes(50))));
+		assertNotEquals(DurationFormat.displayBucket(t0, t0.plus(Duration.ofHours(23)).plus(Duration.ofMinutes(59))),
+				DurationFormat.displayBucket(t0, t0.plus(Duration.ofHours(24))));
 	}
 
 	private static void assertTrueBelow(int bottom, int buttonY) {

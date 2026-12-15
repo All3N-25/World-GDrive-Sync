@@ -155,9 +155,7 @@ final class WorldLockManager {
 	}
 
 	void deleteLock(String worldId, String hostId) throws IOException {
-		while (cloud.deleteLock(worldId, hostId)) {
-			// The store may hold another copy (see CloudStore.deleteLock).
-		}
+		cloud.deleteAllLocks(worldId, hostId);
 	}
 
 	boolean heartbeat(String worldId) throws IOException {

@@ -27,6 +27,7 @@ import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
 import java.time.format.FormatStyle;
 import java.util.List;
+import java.util.function.Supplier;
 
 /**
  * One Shared World's Backups, newest first, with their timestamps; Unmerged Backups are marked.
@@ -151,7 +152,26 @@ public class BackupsScreen extends Screen {
 
 	/** "24 Nov 2026, 18:00 (3h 5m ago)" in this computer's time zone. */
 	static String when(Instant instant) {
-		return formatTimestamp(instant) + " (" + DurationFormat.ago(instant, Instant.now()) + ")";
+		return when(instant, Instant.now());
+	}
+
+	/** "24 Nov 2026, 18:00 (3h 5m ago)" relative to {@code now} in this computer's time zone. */
+	static String when(Instant instant, Instant now) {
+		return formatTimestamp(instant) + " (" + DurationFormat.ago(instant, now) + ")";
+	}
+
+	static Supplier<Component> entryHeadline(Backup backup) {
+		TimedComponent headline = new TimedComponent(backup.savedAt(),
+				now -> Component.translatable("world-gdrive-sync.backups.entry",
+						backup.revision(), when(backup.savedAt(), now)));
+		return headline::get;
+	}
+
+	static @Nullable Component unmergedLabel(Backup backup) {
+		return backup.unmerged()
+				.map(session -> (Component) Component.translatable("world-gdrive-sync.backups.unmerged",
+						session.hostName(), WHEN.format(session.startedAt())).withStyle(ChatFormatting.GOLD))
+				.orElse(null);
 	}
 
 	private static final class BackupList extends ObjectSelectionList<BackupList.Entry> {
@@ -167,32 +187,29 @@ public class BackupsScreen extends Screen {
 
 		static final class Entry extends ObjectSelectionList.Entry<Entry> {
 			private final Minecraft minecraft;
-			private final Backup backup;
+			final Backup backup;
+			private final Supplier<Component> headline;
+			private final @Nullable Component unmergedText;
 
 			Entry(Minecraft minecraft, Backup backup) {
 				this.minecraft = minecraft;
 				this.backup = backup;
+				this.headline = entryHeadline(backup);
+				this.unmergedText = unmergedLabel(backup);
 			}
 
 			@Override
 			public Component getNarration() {
-				return Component.translatable("narrator.select", headline());
-			}
-
-			private Component headline() {
-				return Component.translatable("world-gdrive-sync.backups.entry", backup.revision(), when(backup.savedAt()));
+				return Component.translatable("narrator.select", headline.get());
 			}
 
 			@Override
 			public void extractContent(GuiGraphicsExtractor graphics, boolean hovered) {
 				int x = getContentX() + 3;
 				int y = getContentY() + 1;
-				graphics.text(minecraft.font, headline(), x, y, CommonColors.WHITE, false);
-				if (backup.unmerged().isPresent()) {
-					CrashedSession session = backup.unmerged().get();
-					graphics.text(minecraft.font, Component.translatable("world-gdrive-sync.backups.unmerged",
-									session.hostName(), WHEN.format(session.startedAt())).withStyle(ChatFormatting.GOLD),
-							x, y + 12, CommonColors.LIGHT_GRAY, false);
+				graphics.text(minecraft.font, headline.get(), x, y, CommonColors.WHITE, false);
+				if (unmergedText != null) {
+					graphics.text(minecraft.font, unmergedText, x, y + 12, CommonColors.LIGHT_GRAY, false);
 				}
 			}
 		}
