@@ -76,12 +76,12 @@ public final class HostingSessionState {
 	/**
 	 * A game tick.
 	 *
-	 * @param worldShown   the game shows a world (it is loaded on screen)
-	 * @param worldRunning the game is running a world of its own (an integrated server)
-	 * @param onTitleScreen the title screen is showing
+	 * @param worldShown      the game shows a world (it is loaded on screen)
+	 * @param worldRunning    the game is running a world of its own (an integrated server)
+	 * @param leftLoadingFlow true once the client is no longer on Play's loading or prompt screens
 	 */
-	public synchronized Action tick(boolean worldShown, boolean worldRunning, boolean onTitleScreen) {
-		if (opening != null && onTitleScreen && !worldShown && !worldRunning) {
+	public synchronized Action tick(boolean worldShown, boolean worldRunning, boolean leftLoadingFlow) {
+		if (opening != null && leftLoadingFlow && !worldShown && !worldRunning) {
 			// Play's loading screens never lead back here: the game gave up loading (e.g. an unreadable world).
 			String worldId = opening.worldId();
 			opening = null;
@@ -96,6 +96,15 @@ public final class HostingSessionState {
 	/** The Shared World this player is hosting right now, if any. */
 	public synchronized Optional<String> hostedWorldId() {
 		return Optional.ofNullable(hosting).map(Session::worldId);
+	}
+
+	/**
+	 * True when the current non-null screen means world opening has returned to menus rather than
+	 * still showing a loading or confirmation screen. A null screen never releases the Lock.
+	 */
+	public static boolean leftLoadingFlow(boolean hasScreen, boolean isMenuExitScreen, boolean isMinecraftNamespace) {
+		if (!hasScreen) return false;
+		return isMenuExitScreen || !isMinecraftNamespace;
 	}
 
 	private static Path normalize(Path path) {

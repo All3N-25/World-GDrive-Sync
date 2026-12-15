@@ -36,11 +36,13 @@ public final class LaunchTasks {
 			return null;
 		});
 		if (!accountConnected) return cleanUp;
+		retry.markQueued();
 		CompletableFuture<Void> retried = runner.<Void>run(coordinator -> {
 			coordinator.releasePendingLocks();
 			retry.run(coordinator, report);
 			return null;
 		}).exceptionally(failure -> {
+			retry.clearQueued();
 			report.retryFailed(failure);
 			return null;
 		});

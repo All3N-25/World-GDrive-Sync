@@ -8,10 +8,25 @@ import net.minecraft.nbt.NbtIo;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.Optional;
 
-/** Updates {@code Data.LevelName} inside a world's {@code level.dat}. */
+/** Updates and reads {@code Data.LevelName} inside a world's {@code level.dat}. */
 public final class LevelDatName {
 	private LevelDatName() {
+	}
+
+	/** Reads {@code Data.LevelName} from {@code worldFolder/level.dat}, or empty if unavailable. */
+	public static Optional<String> read(Path worldFolder) {
+		Path levelDat = worldFolder.resolve("level.dat");
+		if (!Files.isRegularFile(levelDat)) return Optional.empty();
+		try {
+			CompoundTag root = NbtIo.readCompressed(levelDat, NbtAccounter.unlimitedHeap());
+			return root.getCompound("Data")
+					.flatMap(data -> data.getString("LevelName"))
+					.filter(name -> !name.isBlank());
+		} catch (IOException | RuntimeException e) {
+			return Optional.empty();
+		}
 	}
 
 	/**

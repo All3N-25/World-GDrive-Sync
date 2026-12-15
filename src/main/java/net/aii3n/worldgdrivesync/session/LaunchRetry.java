@@ -34,6 +34,24 @@ public final class LaunchRetry {
 		}
 	}
 
+	/** What a Shared World row should display beneath its revision and lock status. */
+	public sealed interface RowDisplay {
+		record Active(State state) implements RowDisplay {
+		}
+
+		record OutOfDate() implements RowDisplay {
+		}
+
+		record QueuedWaiting() implements RowDisplay {
+		}
+
+		record PendingUpload() implements RowDisplay {
+		}
+
+		record None() implements RowDisplay {
+		}
+	}
+
 	/** Told about each world's retry, on the thread that runs it. */
 	public interface Report {
 		void started(String worldId);
@@ -47,6 +65,17 @@ public final class LaunchRetry {
 	/** For each world whose retry has ended, what {@link #endedCount} became when it did. */
 	private final Map<String, Long> ended = new ConcurrentHashMap<>();
 	private volatile long endedCount;
+	private volatile boolean queued;
+
+	/** Marks that launch retries are queued on the network thread before {@link #run} inspects Drive/local state. */
+	public void markQueued() {
+		queued = true;
+	}
+
+	/** Clears the queued marker if launch retries finished or failed before populating per-world states. */
+	public void clearQueued() {
+		queued = false;
+	}
 
 	/**
 	 * Retries each of {@link SessionCoordinator#pendingUploads} in turn. A world whose retry fails
@@ -55,13 +84,15 @@ public final class LaunchRetry {
 	 * @throws IOException if the Pending Uploads couldn't be looked up
 	 */
 	public void run(SessionCoordinator coordinator, Report report) throws IOException {
-		List<String> worlds = coordinator.pendingUploads();
-		worlds.forEach(worldId -> states.put(worldId, new State.Waiting()));
+		List<String> worlds = List.of();
 		try {
+			worlds = coordinator.pendingUploads();
+			worlds.forEach(worldId -> states.put(worldId, new State.Waiting()));
+			queued = false;
 			for (String worldId : worlds) retry(coordinator, worldId, report);
 		} finally {
-			// Only left over if something unexpected stopped the loop; no world may stay unplayable.
 			worlds.stream().filter(states::containsKey).forEach(this::end);
+			queued = false;
 		}
 	}
 
@@ -107,11 +138,26 @@ public final class LaunchRetry {
 
 	/**
 	 * Whether Play has to be unavailable for a world, on a list of Shared Worlds asked for when
-	 * {@link #endedCount} was {@code listedAt}: its retry hasn't ended, or the list is older than
-	 * that end (see {@link #endedSince}).
+	 * {@link #endedCount} was {@code listedAt}: launch discovery is queued, its retry hasn't ended,
+	 * or the list is older than that end (see {@link #endedSince}).
 	 */
 	public boolean blocksPlay(String worldId, long listedAt) {
-		return states.containsKey(worldId) || endedSince(worldId, listedAt);
+		return queued || states.containsKey(worldId) || endedSince(worldId, listedAt);
+	}
+
+	/**
+	 * Resolves row retry status in safe volatile read order (reading {@code queued} before
+	 * {@code states}) so a row never flashes a stale Pending Upload state mid-transition.
+	 */
+	public RowDisplay displayFor(String worldId, boolean hasPendingUpload, long listedAt) {
+		boolean wasQueued = queued;
+		State active = states.get(worldId);
+		if (active != null) return new RowDisplay.Active(active);
+		if (endedSince(worldId, listedAt)) return new RowDisplay.OutOfDate();
+		if (hasPendingUpload) {
+			return wasQueued ? new RowDisplay.QueuedWaiting() : new RowDisplay.PendingUpload();
+		}
+		return new RowDisplay.None();
 	}
 
 	/**

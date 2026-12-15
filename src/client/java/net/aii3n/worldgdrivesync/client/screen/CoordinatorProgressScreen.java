@@ -3,6 +3,9 @@ package net.aii3n.worldgdrivesync.client.screen;
 import net.aii3n.worldgdrivesync.WorldGDriveSync;
 import net.aii3n.worldgdrivesync.client.SharedWorlds;
 import net.aii3n.worldgdrivesync.client.StorageMessages;
+import net.aii3n.worldgdrivesync.session.ByteSize;
+import net.aii3n.worldgdrivesync.session.FailureMessages;
+import net.aii3n.worldgdrivesync.session.ProgressErrorLayout;
 import net.aii3n.worldgdrivesync.session.ProgressListener;
 import net.aii3n.worldgdrivesync.session.SessionCoordinator;
 import net.minecraft.ChatFormatting;
@@ -69,7 +72,7 @@ public abstract class CoordinatorProgressScreen<T> extends Screen implements Pro
 				WorldGDriveSync.LOGGER.warn("{} failed", title.getString(), failure);
 				error = StorageMessages.outOfSpace(failure)
 						.map(this::notEnoughSpaceMessage)
-						.orElseGet(() -> failureMessage(SharedWorlds.describe(failure)));
+						.orElseGet(() -> failureMessage(FailureMessages.describe(failure)));
 				rebuildWidgets();
 			}
 		}, minecraft);
@@ -85,10 +88,14 @@ public abstract class CoordinatorProgressScreen<T> extends Screen implements Pro
 	@Override
 	protected void init() {
 		if (error == null) return;
-		addRenderableWidget(new MultiLineTextWidget(width / 2 - 150, height / 2 - 10, error.copy().withStyle(ChatFormatting.RED), font)
-				.setMaxWidth(300).setCentered(true));
+		MultiLineTextWidget errorWidget = new MultiLineTextWidget(error.copy().withStyle(ChatFormatting.RED), font)
+				.setMaxWidth(300)
+				.setCentered(true);
+		ProgressErrorLayout placement = ProgressErrorLayout.place(height, errorWidget.getHeight());
+		errorWidget.setPosition(width / 2 - errorWidget.getWidth() / 2, placement.errorY());
+		addRenderableWidget(errorWidget);
 		addRenderableWidget(Button.builder(CommonComponents.GUI_BACK, b -> onClose())
-				.bounds(width / 2 - 100, height / 2 + 40, 200, 20).build());
+				.bounds(width / 2 - 100, placement.buttonY(), 200, 20).build());
 	}
 
 	@Override
@@ -113,8 +120,10 @@ public abstract class CoordinatorProgressScreen<T> extends Screen implements Pro
 		float fraction = step == null || total <= 0 ? 0 : Math.min(1f, (float) done / total);
 		Component label = step == null ? Component.translatable("world-gdrive-sync.progress.starting") : switch (step) {
 			case ZIPPING -> Component.translatable("world-gdrive-sync.share.zipping");
-			case UPLOADING -> Component.translatable("world-gdrive-sync.share.uploading", megabytes(done), megabytes(total));
-			case DOWNLOADING -> Component.translatable("world-gdrive-sync.progress.downloading", megabytes(done), megabytes(total));
+			case UPLOADING -> Component.translatable("world-gdrive-sync.share.uploading",
+					ByteSize.formatMegabytes(done), ByteSize.formatMegabytes(total));
+			case DOWNLOADING -> Component.translatable("world-gdrive-sync.progress.downloading",
+					ByteSize.formatMegabytes(done), ByteSize.formatMegabytes(total));
 			case UNZIPPING -> Component.translatable("world-gdrive-sync.progress.unzipping");
 			case COPYING -> Component.translatable("world-gdrive-sync.progress.copying");
 		};
@@ -129,9 +138,5 @@ public abstract class CoordinatorProgressScreen<T> extends Screen implements Pro
 			graphics.centeredText(font, Component.translatable("world-gdrive-sync.share.dontClose").withStyle(ChatFormatting.GRAY),
 					width / 2, y + 16, CommonColors.GRAY);
 		}
-	}
-
-	private static String megabytes(long bytes) {
-		return String.format("%.1f", bytes / (1024.0 * 1024.0));
 	}
 }

@@ -3,6 +3,8 @@ package net.aii3n.worldgdrivesync.client.screen;
 import net.aii3n.worldgdrivesync.client.SharedWorlds;
 import net.aii3n.worldgdrivesync.session.Backup;
 import net.aii3n.worldgdrivesync.session.CrashedSession;
+import net.aii3n.worldgdrivesync.session.DurationFormat;
+import net.aii3n.worldgdrivesync.session.FailureMessages;
 import net.aii3n.worldgdrivesync.session.SharedWorld;
 import net.aii3n.worldgdrivesync.session.WorldStatus;
 import net.minecraft.ChatFormatting;
@@ -20,7 +22,6 @@ import net.minecraft.network.chat.Component;
 import net.minecraft.util.CommonColors;
 import org.jspecify.annotations.Nullable;
 
-import java.time.Duration;
 import java.time.Instant;
 import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
@@ -57,9 +58,10 @@ public class BackupsScreen extends Screen {
 	public void added() {
 		if (loading || backups != null) return;
 		loading = true;
+		loadError = null;
 		SharedWorlds.get().run(coordinator -> coordinator.backups(world.id())).whenCompleteAsync((result, error) -> {
 			loading = false;
-			if (error != null) loadError = SharedWorlds.describe(error);
+			if (error != null) loadError = FailureMessages.describe(error);
 			else backups = result;
 			rebuildWidgets();
 		}, screenExecutor);
@@ -149,7 +151,7 @@ public class BackupsScreen extends Screen {
 
 	/** "24 Nov 2026, 18:00 (3h 5m ago)" in this computer's time zone. */
 	static String when(Instant instant) {
-		return formatTimestamp(instant) + " (" + SharedWorldsScreen.duration(Duration.between(instant, Instant.now())) + " ago)";
+		return formatTimestamp(instant) + " (" + DurationFormat.ago(instant, Instant.now()) + ")";
 	}
 
 	private static final class BackupList extends ObjectSelectionList<BackupList.Entry> {

@@ -2,7 +2,11 @@ package net.aii3n.worldgdrivesync.client;
 
 import net.aii3n.worldgdrivesync.WorldGDriveSync;
 import net.aii3n.worldgdrivesync.client.mixin.SectionStorageAccessor;
+import net.aii3n.worldgdrivesync.session.FailureMessages;
 import net.aii3n.worldgdrivesync.session.OpenWorldCopier;
+import net.aii3n.worldgdrivesync.session.PeriodicUploadSchedule;
+import net.aii3n.worldgdrivesync.session.PeriodicUploadSchedule.Attempt;
+import net.aii3n.worldgdrivesync.session.PeriodicUploadSchedule.CompletionAction;
 import net.aii3n.worldgdrivesync.session.ProgressListener;
 import net.aii3n.worldgdrivesync.session.WhileHosted;
 import net.aii3n.worldgdrivesync.session.WorldMetadata;
@@ -17,6 +21,7 @@ import java.io.IOException;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.Optional;
 import java.util.function.BooleanSupplier;
 
 /**
@@ -29,13 +34,8 @@ import java.util.function.BooleanSupplier;
  * periodic upload is given up (see {@link WhileHosted}) so the final upload needn't wait for it.
  */
 final class PeriodicUpload {
-	private static final Duration CHECK_EVERY = Duration.ofMinutes(1);
-	private static final Duration RETRY_AFTER_FAILURE = Duration.ofMinutes(5);
 	private static final Duration SAVE_TIMEOUT = Duration.ofMinutes(2);
-
-	// Client thread only.
-	private static Instant nextCheck = Instant.MIN;
-	private static boolean inFlight;
+	private static final PeriodicUploadSchedule SCHEDULE = new PeriodicUploadSchedule();
 
 	private PeriodicUpload() {
 	}
@@ -46,29 +46,29 @@ final class PeriodicUpload {
 
 	// Client thread.
 	private static void onEndTick(Minecraft minecraft) {
-		String worldId = HostingSession.hostedWorldId();
 		MinecraftServer server = minecraft.getSingleplayerServer();
-		if (worldId == null || server == null || inFlight) return;
-		Instant now = Instant.now();
-		if (now.isBefore(nextCheck)) return;
-		nextCheck = now.plus(CHECK_EVERY);
-		inFlight = true;
+		String worldId = server != null && server.isRunning() ? HostingSession.hostedWorldId() : null;
+		Optional<Attempt> started = SCHEDULE.poll(worldId, Instant.now());
+		if (started.isEmpty()) return;
+		Attempt attempt = started.get();
 
 		// False from the moment save-and-quit halts the server.
 		BooleanSupplier hosted = () -> server.isRunning() && worldId.equals(HostingSession.hostedWorldId());
 		OpenWorldCopier copier = WhileHosted.copier(server, hosted, SAVE_TIMEOUT, folder -> saveWorldInto(server, folder));
 		SharedWorlds.get().run(coordinator -> WhileHosted.upload(hosted, ProgressListener.NONE,
 				progress -> coordinator.periodicUploadDue(worldId) ? coordinator.periodicUpload(worldId, copier, progress) : null)
-		).whenCompleteAsync((WorldMetadata uploaded, Throwable error) -> {
-			inFlight = false;
-			if (error != null) {
-				WorldGDriveSync.LOGGER.warn("Periodic upload of Shared World {} failed: {}", worldId, SharedWorlds.describe(error), error);
-				nextCheck = Instant.now().plus(RETRY_AFTER_FAILURE);
-				StorageMessages.outOfSpace(error).ifPresent(message -> StorageMessages.showOutOfSpaceToast(minecraft, message));
-			} else if (uploaded != null) {
+		).whenComplete((WorldMetadata uploaded, Throwable error) -> {
+			// Clear in-flight state synchronously so Minecraft.disconnect().dropAllTasks() can never jam it.
+			CompletionAction action = SCHEDULE.complete(attempt, error != null, hosted.getAsBoolean(), Instant.now());
+			if (action == CompletionAction.FAILED) {
+				WorldGDriveSync.LOGGER.warn("Periodic upload of Shared World {} failed: {}",
+						worldId, FailureMessages.describe(error), error);
+				StorageMessages.outOfSpace(error)
+						.ifPresent(message -> minecraft.execute(() -> StorageMessages.showOutOfSpaceToast(minecraft, message)));
+			} else if (action == CompletionAction.UPLOADED && uploaded != null) {
 				WorldGDriveSync.LOGGER.info("Periodic upload of Shared World {} done: Revision {}", worldId, uploaded.revision());
 			}
-		}, minecraft);
+		});
 	}
 
 	/** Server thread. */
