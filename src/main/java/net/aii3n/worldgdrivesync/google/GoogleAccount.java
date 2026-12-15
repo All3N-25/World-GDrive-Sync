@@ -5,6 +5,7 @@ import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpServer;
+import net.aii3n.worldgdrivesync.io.HttpRetry;
 
 import java.io.IOException;
 import java.net.InetAddress;
@@ -29,7 +30,6 @@ import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.CompletionException;
 import java.util.concurrent.ExecutionException;
 import java.util.function.Consumer;
 import java.util.stream.Collectors;
@@ -45,28 +45,48 @@ public final class GoogleAccount {
 	private static final SecureRandom RANDOM = new SecureRandom();
 	/** Replace the access token this long before Google says it expires. */
 	private static final Duration EXPIRY_MARGIN = Duration.ofMinutes(2);
+	private static final int TOKEN_ATTEMPTS = 4;
+
+	@FunctionalInterface
+	interface Pause {
+		void sleep(long millis) throws InterruptedException;
+	}
 
 	private final Path tokenFile;
 	private final OAuthClient client;
 	private final GoogleEndpoints endpoints;
 	private final HttpClient http = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(20)).build();
 	private final InstantSource clock;
+	private final Pause pause;
+	private final Object stateLock = new Object();
+	private final Object refreshLock = new Object();
 	private volatile StoredSignIn stored;
 	/** Kept in memory only, never written to disk. */
 	private volatile AccessToken accessToken;
+	private volatile long sessionGeneration;
 
 	/** Loads any sign-in saved by an earlier game session from {@code tokenFile}. */
 	public GoogleAccount(Path tokenFile, OAuthClient client, GoogleEndpoints endpoints) {
-		this(tokenFile, client, endpoints, InstantSource.system());
+		this(tokenFile, client, endpoints, InstantSource.system(), Thread::sleep);
 	}
 
 	/** As above, with the clock that decides when the access token needs replacing. */
 	public GoogleAccount(Path tokenFile, OAuthClient client, GoogleEndpoints endpoints, InstantSource clock) {
+		this(tokenFile, client, endpoints, clock, Thread::sleep);
+	}
+
+	GoogleAccount(Path tokenFile, OAuthClient client, GoogleEndpoints endpoints, InstantSource clock, Pause pause) {
 		this.tokenFile = tokenFile;
 		this.client = client;
 		this.endpoints = endpoints;
 		this.clock = clock;
+		this.pause = pause;
 		this.stored = StoredSignIn.load(tokenFile).orElse(null);
+	}
+
+	/** Changes whenever a sign-in is saved or forgotten, so caches keyed by account can invalidate. */
+	public long sessionGeneration() {
+		return sessionGeneration;
 	}
 
 	/**
@@ -78,53 +98,103 @@ public final class GoogleAccount {
 	 *                             the sign-in was revoked or expired; in that last case the player
 	 *                             is disconnected and must connect again
 	 */
-	public synchronized String accessToken() {
-		StoredSignIn signIn = stored;
-		if (signIn == null) throw new GoogleAuthException("Not connected to Google");
-		AccessToken current = accessToken;
-		if (current != null && clock.instant().isBefore(current.expiresAt().minus(EXPIRY_MARGIN))) return current.value();
+	public String accessToken() {
+		synchronized (stateLock) {
+			if (stored == null) throw new GoogleAuthException("Not connected to Google");
+			AccessToken current = accessToken;
+			if (current != null && clock.instant().isBefore(current.expiresAt().minus(EXPIRY_MARGIN))) {
+				return current.value();
+			}
+		}
 
-		Map<String, String> params = new LinkedHashMap<>();
-		params.put("client_id", client.clientId());
-		params.put("client_secret", client.clientSecret());
-		params.put("refresh_token", signIn.refreshToken());
-		params.put("grant_type", "refresh_token");
-		HttpResponse<String> response;
+		synchronized (refreshLock) {
+			for (int attempt = 1; ; attempt++) {
+				StoredSignIn signIn;
+				long gen;
+				synchronized (stateLock) {
+					signIn = stored;
+					gen = sessionGeneration;
+					if (signIn == null) throw new GoogleAuthException("Not connected to Google");
+					AccessToken current = accessToken;
+					if (current != null && clock.instant().isBefore(current.expiresAt().minus(EXPIRY_MARGIN))) {
+						return current.value();
+					}
+				}
+
+				Map<String, String> params = new LinkedHashMap<>();
+				params.put("client_id", client.clientId());
+				params.put("client_secret", client.clientSecret());
+				params.put("refresh_token", signIn.refreshToken());
+				params.put("grant_type", "refresh_token");
+				HttpResponse<String> response;
+				try {
+					// get, not join: a periodic upload that is given up is interrupted, and mustn't wait this out.
+					response = postForm(endpoints.token(), params).get();
+				} catch (ExecutionException e) {
+					if (e.getCause() instanceof IOException && attempt < TOKEN_ATTEMPTS) {
+						backOff(attempt, null);
+						continue;
+					}
+					throw new GoogleAuthException("Couldn't reach Google", e.getCause());
+				} catch (InterruptedException e) {
+					Thread.currentThread().interrupt();
+					throw new GoogleAuthException("Interrupted while renewing access", e);
+				}
+
+				JsonObject json = parseJson(response.body());
+				if ("invalid_grant".equals(string(json, "error"))) {
+					forget(signIn);
+					throw new GoogleAuthException("The Google sign-in was revoked or has expired; connect again in settings");
+				}
+				int status = response.statusCode();
+				if (status == 200 && json.has("access_token")) {
+					AccessToken refreshed = accessTokenFrom(json);
+					synchronized (stateLock) {
+						if (stored != signIn || sessionGeneration != gen) {
+							throw new GoogleAuthException("Not connected to Google");
+						}
+						accessToken = refreshed;
+						return refreshed.value();
+					}
+				}
+				if ((status == 429 || status / 100 == 5) && attempt < TOKEN_ATTEMPTS) {
+					backOff(attempt, response);
+					continue;
+				}
+				throw new GoogleAuthException("Google refused to renew access: " + describeError(json, status));
+			}
+		}
+	}
+
+	private void backOff(int attempt, HttpResponse<?> response) {
+		long delayMillis = HttpRetry.delayMillis(attempt, response, clock.instant());
 		try {
-			// get, not join: a periodic upload that is given up is interrupted, and mustn't wait this out.
-			response = postForm(endpoints.token(), params).get();
-		} catch (ExecutionException e) {
-			throw new GoogleAuthException("Couldn't reach Google", e.getCause());
+			pause.sleep(delayMillis);
 		} catch (InterruptedException e) {
 			Thread.currentThread().interrupt();
 			throw new GoogleAuthException("Interrupted while renewing access", e);
 		}
-		JsonObject json = parseJson(response.body());
-		if ("invalid_grant".equals(string(json, "error"))) {
-			forget(signIn);
-			throw new GoogleAuthException("The Google sign-in was revoked or has expired; connect again in settings");
-		}
-		if (response.statusCode() != 200 || !json.has("access_token")) {
-			throw new GoogleAuthException("Google refused to renew access: " + describeError(json, response.statusCode()));
-		}
-		accessToken = accessTokenFrom(json);
-		return accessToken.value();
 	}
 
 	/** Drive answered 401 to {@code token}: the next {@link #accessToken()} fetches a new one. */
-	public synchronized void accessTokenRejected(String token) {
-		AccessToken current = accessToken;
-		if (current != null && current.value().equals(token)) accessToken = null;
+	public void accessTokenRejected(String token) {
+		synchronized (stateLock) {
+			AccessToken current = accessToken;
+			if (current != null && current.value().equals(token)) accessToken = null;
+		}
 	}
 
-	private synchronized void forget(StoredSignIn signIn) {
-		if (stored != signIn) return;
-		stored = null;
-		accessToken = null;
-		try {
-			StoredSignIn.delete(tokenFile);
-		} catch (IOException ignored) {
-			// It is useless anyway; the next sign-in overwrites it.
+	private void forget(StoredSignIn signIn) {
+		synchronized (stateLock) {
+			if (stored != signIn) return;
+			stored = null;
+			accessToken = null;
+			sessionGeneration++;
+			try {
+				StoredSignIn.delete(tokenFile);
+			} catch (IOException ignored) {
+				// It is useless anyway; the next sign-in overwrites it.
+			}
 		}
 	}
 
@@ -140,11 +210,12 @@ public final class GoogleAccount {
 	/** The connected account's email, or empty when not connected. */
 	public Optional<String> connectedAccount() {
 		StoredSignIn current = stored;
-		return current == null ? Optional.empty() : Optional.of(current.accountEmail());
+		return current == null ? Optional.empty()
+				: Optional.ofNullable(current.accountEmail()).filter(email -> !email.isBlank());
 	}
 
 	public boolean isConnected() {
-		return connectedAccount().isPresent();
+		return stored != null;
 	}
 
 	/**
@@ -199,47 +270,56 @@ public final class GoogleAccount {
 	 * the sign-in is already gone from this machine.
 	 */
 	public CompletableFuture<Void> disconnect() {
-		StoredSignIn previous = stored;
-		stored = null;
-		accessToken = null;
-		try {
-			StoredSignIn.delete(tokenFile);
-		} catch (IOException e) {
-			return CompletableFuture.failedFuture(new GoogleAuthException("Couldn't delete the saved sign-in", e));
+		StoredSignIn previous;
+		synchronized (stateLock) {
+			previous = stored;
+			stored = null;
+			accessToken = null;
+			sessionGeneration++;
+			try {
+				StoredSignIn.delete(tokenFile);
+			} catch (IOException e) {
+				return CompletableFuture.failedFuture(new GoogleAuthException("Couldn't delete the saved sign-in", e));
+			}
 		}
 		if (previous == null) return CompletableFuture.completedFuture(null);
 		return postForm(endpoints.revoke(), Map.of("token", previous.refreshToken()))
 				.handle((response, error) -> null);
 	}
 
-	private synchronized String remember(StoredSignIn signIn, AccessToken token) {
+	private String remember(StoredSignIn signIn, AccessToken token) {
 		if (signIn.refreshToken() == null) {
 			throw new GoogleAuthException("Google didn't grant offline access; try connecting again");
 		}
-		try {
-			signIn.save(tokenFile);
-		} catch (IOException e) {
-			throw new GoogleAuthException("Couldn't save the sign-in", e);
+		synchronized (stateLock) {
+			try {
+				signIn.save(tokenFile);
+			} catch (IOException e) {
+				throw new GoogleAuthException("Couldn't save the sign-in", e);
+			}
+			stored = signIn;
+			accessToken = token;
+			sessionGeneration++;
+			return signIn.accountEmail();
 		}
-		stored = signIn;
-		accessToken = token;
-		return signIn.accountEmail();
 	}
 
 	private static void answerRedirect(HttpExchange exchange, String expectedState, CompletableFuture<String> code) throws IOException {
 		Map<String, String> query = parseQuery(exchange.getRequestURI().getRawQuery());
 		String page;
 		Runnable settle;
-		if (query.containsKey("error")) {
-			settle = () -> code.completeExceptionally(new GoogleAuthException("Google sign-in was not completed: " + query.get("error")));
-			page = "Sign-in was cancelled. You can close this tab and return to Minecraft.";
-		} else if (query.containsKey("code")) {
-			if (expectedState.equals(query.get("state"))) {
-				settle = () -> code.complete(query.get("code"));
-				page = "Signed in. You can close this tab and return to Minecraft.";
-			} else {
+		boolean hasError = query.containsKey("error");
+		boolean hasCode = query.containsKey("code");
+		if (hasError || hasCode) {
+			if (!expectedState.equals(query.get("state"))) {
 				settle = () -> code.completeExceptionally(new GoogleAuthException("Sign-in answer didn't match this sign-in attempt"));
 				page = "This sign-in link is out of date. Start again from Minecraft.";
+			} else if (hasError) {
+				settle = () -> code.completeExceptionally(new GoogleAuthException("Google sign-in was not completed: " + query.get("error")));
+				page = "Sign-in was cancelled. You can close this tab and return to Minecraft.";
+			} else {
+				settle = () -> code.complete(query.get("code"));
+				page = "Signed in. You can close this tab and return to Minecraft.";
 			}
 		} else {
 			// Not the redirect (e.g. a favicon request); ignore.
@@ -293,7 +373,12 @@ public final class GoogleAccount {
 			}
 			JsonObject user = json.getAsJsonObject("user");
 			String email = string(user, "emailAddress");
-			return email != null ? email : string(user, "displayName");
+			String display = string(user, "displayName");
+			String identity = (email != null && !email.isBlank()) ? email : display;
+			if (identity == null || identity.isBlank()) {
+				throw new GoogleAuthException("Couldn't read the connected account: missing account identity");
+			}
+			return identity;
 		});
 	}
 

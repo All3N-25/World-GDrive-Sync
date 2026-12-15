@@ -96,6 +96,26 @@ class LaunchTasksTest {
 		assertEquals(List.of(worldId), coordinator.pendingUploads());
 	}
 
+	@Test
+	void launchTasksFlushesPersistedLocksToReleaseAfterRestartAndPreservesDiskFileDuringCleanup() throws Exception {
+		Path otherWorldDir = Files.createDirectories(saves.resolve("other"));
+		Files.writeString(otherWorldDir.resolve("level.dat"), "other");
+		String otherId = coordinator.share(otherWorldDir, "Other", ProgressListener.NONE).id();
+		coordinator.play(otherId, ProgressListener.NONE);
+		cloud.failLockDeletes();
+		coordinator.quit(otherId, ProgressListener.NONE);
+		cloud.lockDeletesWork();
+
+		SessionCoordinator afterRestart = new SessionCoordinator(cloud, new TestClock(Instant.parse("2026-11-24T18:05:00Z")),
+				sharedsaves, new Player("uuid-alice", "Alice"));
+		CoordinatorRunner restartedRunner = new CoordinatorRunner(() -> afterRestart);
+		LaunchTasks.queue(restartedRunner, true, new LaunchRetry(), report).get(5, TimeUnit.SECONDS);
+
+		assertEquals(List.of(), cloud.lockHolders(otherId), "persisted Lock release must flush on launch");
+		assertFalse(Files.exists(sharedsaves.resolve(".wgds-locks-to-release")));
+		assertEquals(List.of(), afterRestart.pendingUploads());
+	}
+
 	private void queue(boolean accountConnected) throws Exception {
 		LaunchTasks.queue(runner, accountConnected, new LaunchRetry(), report).get(5, TimeUnit.SECONDS);
 	}

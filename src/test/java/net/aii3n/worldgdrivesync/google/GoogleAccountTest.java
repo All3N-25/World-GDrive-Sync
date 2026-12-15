@@ -5,6 +5,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
+import java.net.URI;
 import java.nio.file.Path;
 import java.util.List;
 import java.util.Optional;
@@ -142,5 +143,35 @@ class GoogleAccountTest {
 	@Test
 	void notConnectedBeforeAnySignIn() {
 		assertEquals(Optional.empty(), newAccount().connectedAccount());
+	}
+
+	@Test
+	void nullAccountEmailInStoredSignInDoesNotThrowOnConnectedAccountOrIsConnected() throws Exception {
+		Path tokenFile = configDir.resolve("google-token.json");
+		java.nio.file.Files.writeString(tokenFile, "{\"refreshToken\":\"refresh-1\"}");
+		GoogleAccount account = newAccount();
+
+		assertEquals(Optional.empty(), account.connectedAccount());
+		assertTrue(account.isConnected());
+	}
+
+	@Test
+	void errorRedirectWithForgedOrMissingStateIsRejectedAsStaleAttempt() throws Exception {
+		FakeBrowser browser = FakeBrowser.approving(google);
+		GoogleAccount account = newAccount();
+		SignIn signIn = account.signIn(uri -> {
+			var query = FakeGoogle.parseForm(uri.getRawQuery());
+			URI redirect = URI.create(query.get("redirect_uri") + "?error=access_denied&state=wrong-state");
+			java.net.http.HttpClient.newHttpClient().sendAsync(
+					java.net.http.HttpRequest.newBuilder(redirect).GET().build(),
+					java.net.http.HttpResponse.BodyHandlers.ofString())
+					.whenComplete((r, e) -> {
+						if (e != null) browser.redirectPage.completeExceptionally(e);
+						else browser.redirectPage.complete(r.body());
+					});
+		});
+
+		assertThrows(ExecutionException.class, () -> signIn.result().get(5, TimeUnit.SECONDS));
+		assertEquals(page("This sign-in link is out of date. Start again from Minecraft."), browser.redirectPage.get(5, TimeUnit.SECONDS));
 	}
 }

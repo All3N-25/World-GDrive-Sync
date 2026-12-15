@@ -1,7 +1,6 @@
 package net.aii3n.worldgdrivesync.session;
 
 import java.io.IOException;
-import java.io.InterruptedIOException;
 import java.nio.file.DirectoryNotEmptyException;
 import java.nio.file.FileAlreadyExistsException;
 import java.nio.file.Files;
@@ -14,8 +13,6 @@ import java.util.Comparator;
 import java.util.List;
 import java.util.Optional;
 import java.util.OptionalLong;
-import java.util.Set;
-import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.Consumer;
 import java.util.function.LongConsumer;
 import java.util.function.Supplier;
@@ -44,15 +41,7 @@ public final class SessionCoordinator {
 	private final LocalCopyFolders folders;
 	private final Player me;
 	private final Supplier<Settings> settings;
-	/** The worlds this player took the Lock on through this coordinator and hasn't released. */
-	private final Set<String> heldLocks = ConcurrentHashMap.newKeySet();
-	/**
-	 * Worlds whose Lock couldn't be deleted after {@link #quit}'s upload, or an Unmerged Backup on
-	 * retry, succeeded; Heartbeats retry.
-	 * Synchronized on while retrying and while {@link #takeLock} cancels a retry, so a retry never
-	 * deletes a Lock just taken again.
-	 */
-	private final Set<String> locksToRelease = ConcurrentHashMap.newKeySet();
+	private final WorldLockManager locks;
 	private final Object quotaLedgerLock = new Object();
 	private PendingDeletion pendingDeletion;
 	/** See {@link #whenNearlyFullWarning}. */
@@ -87,6 +76,18 @@ public final class SessionCoordinator {
 		this.folders = new LocalCopyFolders(localCopies, mover);
 		this.me = me;
 		this.settings = settings;
+		this.locks = new WorldLockManager(cloud, clock, this.folders, me, LOCK_SETTLE_TIME);
+	}
+
+	public static void clearPersistedLocksToRelease(Path localCopies) {
+		LocalCopyFolders.clearPersistedLocksToRelease(localCopies);
+	}
+
+	public void resetAccountState() {
+		locks.reset();
+		synchronized (quotaLedgerLock) {
+			pendingDeletion = null;
+		}
 	}
 
 	/**
@@ -419,7 +420,7 @@ public final class SessionCoordinator {
 	 *         {@link PlayResult.Stale} if the Lock someone else holds is Stale (offer {@link #takeOver})
 	 */
 	public PlayResult play(String worldId, ProgressListener progress) throws IOException {
-		Optional<Lock> held = currentLock(worldId);
+		Optional<Lock> held = locks.current(worldId);
 		if (held.isPresent() && !held.get().heldBy(me)) {
 			return isStale(held.get()) ? new PlayResult.Stale(held.get()) : new PlayResult.Refused(held.get());
 		}
@@ -436,13 +437,13 @@ public final class SessionCoordinator {
 	 * @return as {@link #play}, but never {@link PlayResult.Stale}
 	 */
 	public PlayResult takeOver(String worldId, ProgressListener progress) throws IOException {
-		Optional<Lock> held = currentLock(worldId);
+		Optional<Lock> held = locks.current(worldId);
 		if (held.isPresent() && !held.get().heldBy(me)) {
 			if (!isStale(held.get())) return new PlayResult.Refused(held.get());
-			Optional<Lock> reread = currentLock(worldId);
+			Optional<Lock> reread = locks.current(worldId);
 			// A moved Heartbeat, or another Lock now counting: not the one found Stale.
 			if (reread.isPresent() && !reread.equals(held)) return new PlayResult.Refused(reread.get());
-			if (reread.isPresent()) deleteLock(worldId, reread.get().hostId());
+			if (reread.isPresent()) locks.deleteLock(worldId, reread.get().hostId());
 		}
 		return becomeHost(worldId, held.isPresent() && held.get().heldBy(me), progress);
 	}
@@ -459,7 +460,7 @@ public final class SessionCoordinator {
 	 */
 	private PlayResult becomeHost(String worldId, boolean alreadyHeld, ProgressListener progress) throws IOException {
 		Instant startedAt = clock.instant();
-		Optional<Lock> winner = takeLock(worldId, startedAt, alreadyHeld);
+		Optional<Lock> winner = locks.take(worldId, startedAt, alreadyHeld, () -> hasUnsavedProgress(worldId));
 		if (winner.isPresent()) return new PlayResult.Refused(winner.get());
 		try {
 			Optional<Backup> unmerged = bringLocalCopyUpToDate(worldId, progress);
@@ -486,10 +487,10 @@ public final class SessionCoordinator {
 		Path folder = folders.of(worldId);
 		Optional<LocalCopyRecord> record = LocalCopyRecord.read(folder);
 		if (record.isPresent() && record.get().hasUnsavedProgress() && !cloudMovedPast(worldId, record.get())) {
-			record.get().withPendingUpload(true).write(folder);
+			record.get().withPendingUpload(true).withUnplayed(false).write(folder);
 			return;
 		}
-		releaseLock(worldId);
+		locks.releaseOrThrowAndQueue(worldId);
 	}
 
 	/** Whether someone uploaded a newer Revision than this Local Copy's; false if that can't be told. */
@@ -502,36 +503,9 @@ public final class SessionCoordinator {
 		}
 	}
 
-	/**
-	 * Writes this player's Lock, waits for a simultaneous one to show up, and settles who won.
-	 *
-	 * @param alreadyHeld see {@link #becomeHost}: if set, a failure leaves the Lock in place
-	 * @return empty if this player now holds the Lock; otherwise the winner's Lock (this player's own
-	 *         has been deleted again)
-	 */
-	private Optional<Lock> takeLock(String worldId, Instant startedAt, boolean alreadyHeld) throws IOException {
-		synchronized (locksToRelease) {
-			locksToRelease.remove(worldId); // the Lock left behind by a quit is this new one now
-		}
-		cloud.writeLock(worldId, Lock.takenBy(me, startedAt));
-		try {
-			try {
-				clock.sleep(LOCK_SETTLE_TIME);
-			} catch (InterruptedException e) {
-				Thread.currentThread().interrupt();
-				throw new InterruptedIOException("Interrupted while taking the Lock");
-			}
-			Optional<Lock> winner = currentLock(worldId);
-			if (winner.isPresent() && !winner.get().heldBy(me)) {
-				releaseLock(worldId);
-				return winner;
-			}
-			heldLocks.add(worldId);
-			return Optional.empty();
-		} catch (IOException | RuntimeException e) {
-			if (!alreadyHeld) releaseLock(worldId);
-			throw e;
-		}
+	private boolean cloudMovedPastCurrent(String worldId, LocalCopyRecord fallback) {
+		LocalCopyRecord recorded = LocalCopyRecord.read(folders.of(worldId)).orElse(fallback);
+		return cloudMovedPast(worldId, recorded);
 	}
 
 	/**
@@ -568,14 +542,29 @@ public final class SessionCoordinator {
 	 */
 	private Backup keepAsUnmergedBackup(String worldId, LocalCopyRecord record, ProgressListener progress) throws IOException {
 		Path folder = folders.of(worldId);
+		if (record.sentUnmergedBackup().isPresent()) {
+			LocalCopyRecord.SentUnmergedBackup sent = record.sentUnmergedBackup().get();
+			if (sent.contents().equals(WorldZip.contentsDigest(folder))) {
+				Optional<Backup> alreadyStored = cloud.listBackups(worldId).stream()
+						.filter(sent::matches)
+						.findFirst();
+				if (alreadyStored.isPresent()) {
+					new LocalCopyRecord(record.revision()).write(folder);
+					pruneBackups(worldId);
+					return alreadyStored.get();
+				}
+			}
+		}
 		Path zip = folders.newStagingZip();
 		try {
-			WorldZip.zip(folder, zip, progress);
+			String contents = WorldZip.zip(folder, zip, progress);
 			long size = Files.size(zip);
 			Instant now = clock.instant();
 			CrashedSession session = new CrashedSession(me.id(), me.name(), record.sessionStartedAt().orElse(now));
 			BackupLabel label = new BackupLabel(record.revision(), now, Optional.of(session));
 			return uploadIfItFits(() -> worldName(worldId), size, () -> {
+				record.withSentUnmergedBackup(Optional.of(new LocalCopyRecord.SentUnmergedBackup(label, contents)))
+						.write(folder);
 				Backup backup = cloud.uploadBackup(worldId, zip, label,
 						sent -> progress.onProgress(ProgressListener.Step.UPLOADING, sent, size));
 				new LocalCopyRecord(record.revision()).write(folder);
@@ -594,8 +583,12 @@ public final class SessionCoordinator {
 	private void markSessionOpen(String worldId, Instant startedAt) throws IOException {
 		Path folder = folders.of(worldId);
 		LocalCopyRecord record = LocalCopyRecord.read(folder).orElseThrow(() -> new IOException("No Local Copy of " + worldId));
-		if (record.sessionStartedAt().isPresent()) return;
-		record.withSessionStartedAt(Optional.of(startedAt)).write(folder);
+		boolean resuming = record.hasUnsavedProgress();
+		LocalCopyRecord updated = record
+				.withSessionStartedAt(resuming ? record.sessionStartedAt().or(() -> Optional.of(startedAt)) : Optional.of(startedAt))
+				.withUnplayed(!resuming)
+				.withLastUploadedAt(Optional.empty());
+		if (!updated.equals(record)) updated.write(folder);
 	}
 
 	/**
@@ -626,13 +619,10 @@ public final class SessionCoordinator {
 	 * be uploaded: the Lock is kept and the Local Copy becomes a Pending Upload.
 	 */
 	public void leaveWithoutPlaying(String worldId) throws IOException {
-		// The session this Play opened is over with nothing to upload. A crashed session it resumed
-		// started before this Lock, and still holds unsaved progress, so that one stays open.
-		Optional<Lock> mine = cloud.readLocks(worldId).stream().filter(lock -> lock.heldBy(me)).findFirst();
 		Path folder = folders.of(worldId);
 		Optional<LocalCopyRecord> record = LocalCopyRecord.read(folder);
-		if (mine.isPresent() && record.isPresent() && record.get().sessionStartedAt().equals(Optional.of(mine.get().startedAt()))) {
-			record.get().withSessionStartedAt(Optional.empty()).write(folder);
+		if (record.isPresent() && record.get().unplayed() && !record.get().pendingUpload()) {
+			record.get().withSessionStartedAt(Optional.empty()).withUnplayed(false).write(folder);
 		}
 		giveUpHosting(worldId);
 	}
@@ -662,12 +652,7 @@ public final class SessionCoordinator {
 
 	/** Releases the Lock once the progress it protected is in the cloud; a failure is retried by Heartbeats. */
 	private void releaseLockOrRetryLater(String worldId) {
-		try {
-			releaseLock(worldId);
-		} catch (IOException | RuntimeException e) {
-			locksToRelease.add(worldId);
-			LOGGER.log(System.Logger.Level.WARNING, "Uploaded " + worldId + " but couldn't release its Lock; will retry with the next Heartbeat", e);
-		}
+		locks.releaseOrQueue(worldId);
 	}
 
 	/**
@@ -692,8 +677,7 @@ public final class SessionCoordinator {
 		LocalCopyRecord record = LocalCopyRecord.read(folder).filter(LocalCopyRecord::hasUnsavedProgress)
 				.orElseThrow(() -> new IOException("No Pending Upload of " + worldId + " on this computer"));
 		if (!record.pendingUpload()) {
-			// A session that ended without its final upload: from now on it is a Pending Upload.
-			record = record.withPendingUpload(true);
+			record = record.withPendingUpload(true).withUnplayed(false);
 			record.write(folder);
 		}
 		WorldMetadata current = cloud.readMetadata(worldId)
@@ -702,17 +686,21 @@ public final class SessionCoordinator {
 		if (record.isStoredAs(current, folder)) return finishStoredUpload(worldId, current);
 		if (current.revision() > record.revision()) {
 			Backup unmerged = keepAsUnmergedBackup(worldId, record, progress);
-			// The progress is safe now and nothing is left to upload, so the Lock would only keep friends out.
-			releaseLockOrRetryLater(worldId);
+			locks.releaseOrQueue(worldId);
 			download(worldId, current, progress);
 			return new RetryResult.KeptAsUnmergedBackup(unmerged);
 		}
-		Optional<Lock> held = currentLock(worldId);
-		if (held.isEmpty()) held = takeLock(worldId, clock.instant(), false);
-		if (held.isPresent() && !held.get().heldBy(me)) {
+		Optional<Lock> held = locks.current(worldId);
+		if (held.isEmpty()) {
+			Optional<Lock> winner = locks.take(worldId, clock.instant(), false, () -> hasUnsavedProgress(worldId));
+			if (winner.isPresent()) {
+				throw new IOException(winner.get().hostName() + " is hosting this world now, so your Pending Upload can't be uploaded");
+			}
+		} else if (!held.get().heldBy(me)) {
 			throw new IOException(held.get().hostName() + " is hosting this world now, so your Pending Upload can't be uploaded");
+		} else {
+			locks.registerHeld(worldId, held.get().startedAt());
 		}
-		heldLocks.add(worldId); // Kept since before a restart, or just taken: Heartbeats from now on.
 		try {
 			return new RetryResult.Uploaded(quit(worldId, progress));
 		} catch (SupersededUploadException superseded) {
@@ -720,6 +708,21 @@ public final class SessionCoordinator {
 					.orElseThrow(() -> new IOException("Shared World " + worldId + " has no Current Save"));
 			download(worldId, newer, progress);
 			return new RetryResult.KeptAsUnmergedBackup(superseded.unmergedBackup());
+		} catch (IOException | RuntimeException failure) {
+			if (cloudMovedPastCurrent(worldId, record)) {
+				locks.releaseOrQueue(worldId);
+			} else if (!mayStillHoldCloudLock(worldId)) {
+				locks.forgetHeld(worldId);
+			}
+			throw failure;
+		}
+	}
+
+	private boolean mayStillHoldCloudLock(String worldId) {
+		try {
+			return locks.current(worldId).filter(lock -> lock.heldBy(me)).isPresent();
+		} catch (IOException e) {
+			return true;
 		}
 	}
 
@@ -732,7 +735,7 @@ public final class SessionCoordinator {
 		Optional<StorageQuota> rawBaseline = readQuota();
 		new LocalCopyRecord(current.revision()).write(folders.of(worldId));
 		long prunedBytes = pruneBackups(worldId);
-		releaseLockOrRetryLater(worldId);
+		locks.releaseOrQueue(worldId);
 		try {
 			warnIfNearlyFull(cloud.currentSaveSize(worldId), 0L, prunedBytes, rawBaseline);
 		} catch (IOException | RuntimeException e) {
@@ -745,7 +748,7 @@ public final class SessionCoordinator {
 	private static void markPendingUpload(Path folder, Exception failure) {
 		try {
 			LocalCopyRecord record = LocalCopyRecord.read(folder).orElseThrow(() -> new IOException("The Local Copy's record is gone"));
-			record.withPendingUpload(true).write(folder);
+			record.withPendingUpload(true).withUnplayed(false).write(folder);
 		} catch (IOException e) {
 			// The upload failure stays the one reported; the Lock is kept either way.
 			failure.addSuppressed(e);
@@ -754,17 +757,19 @@ public final class SessionCoordinator {
 
 	/**
 	 * Whether this player is hosting the world and a periodic upload is due: periodic upload is
-	 * enabled and a whole interval has passed since the later of the last upload and the start of
-	 * hosting. Reads the cloud store, so check it now and then rather than every tick.
+	 * enabled and a whole interval has passed since the later of this Host's last periodic upload and
+	 * the start of hosting (both measured on this Host's clock, independent of prior Hosts' clocks).
+	 * Reads the cloud store, so check it now and then rather than every tick.
 	 */
 	public boolean periodicUploadDue(String worldId) throws IOException {
 		Settings current = settings.get();
 		if (!current.periodicUploadEnabled()) return false;
-		Optional<Lock> lock = currentLock(worldId);
+		Optional<Lock> lock = locks.current(worldId);
 		if (lock.isEmpty() || !lock.get().heldBy(me)) return false;
 		Instant since = lock.get().startedAt();
-		Optional<WorldMetadata> metadata = cloud.readMetadata(worldId);
-		if (metadata.isPresent() && metadata.get().savedAt().isAfter(since)) since = metadata.get().savedAt();
+		Optional<Instant> lastUploaded = LocalCopyRecord.read(folders.of(worldId))
+				.flatMap(LocalCopyRecord::lastUploadedAt);
+		if (lastUploaded.isPresent() && lastUploaded.get().isAfter(since)) since = lastUploaded.get();
 		return !clock.instant().isBefore(since.plus(current.periodicUploadInterval()));
 	}
 
@@ -831,11 +836,14 @@ public final class SessionCoordinator {
 						unmergedFallback, sent -> progress.onProgress(ProgressListener.Step.UPLOADING, sent, size));
 				if (replaced instanceof ReplaceResult.Replaced) {
 					LocalCopyRecord uploaded = LocalCopyRecord.read(localFolder).orElse(new LocalCopyRecord(next.revision()))
-							.withRevision(next.revision()).withPendingUpload(false).withSentUpload(Optional.empty());
+							.withRevision(next.revision()).withPendingUpload(false).withUnplayed(false)
+							.withSentUpload(Optional.empty())
+							.withLastUploadedAt(endsSession ? Optional.empty() : Optional.of(next.savedAt()));
 					if (endsSession) uploaded = uploaded.withSessionStartedAt(Optional.empty());
 					uploaded.write(localFolder);
 				} else if (local.isPresent()) {
-					LocalCopyRecord kept = local.get().withPendingUpload(false).withSentUpload(Optional.empty());
+					LocalCopyRecord kept = local.get().withPendingUpload(false).withUnplayed(false)
+							.withSentUpload(Optional.empty()).withLastUploadedAt(Optional.empty());
 					if (endsSession) kept = kept.withSessionStartedAt(Optional.empty());
 					kept.write(localFolder);
 				}
@@ -858,7 +866,7 @@ public final class SessionCoordinator {
 	 * the Current Save is still the Revision this Local Copy came from or last uploaded.
 	 */
 	private void ensureStillHost(String worldId, WorldMetadata current, Optional<LocalCopyRecord> local) throws IOException {
-		Optional<Lock> held = currentLock(worldId);
+		Optional<Lock> held = locks.current(worldId);
 		if (held.isEmpty() || !held.get().heldBy(me)) {
 			throw new IOException(held.map(lock -> lock.hostName() + " Took Over").orElse("Your Lock is gone")
 					+ ", so this upload won't replace the Shared World; your progress is kept on this computer");
@@ -877,9 +885,12 @@ public final class SessionCoordinator {
 	 * @return whether this player still holds the Lock that counts (the earliest)
 	 */
 	public boolean heartbeat(String worldId) throws IOException {
-		Optional<Lock> current = currentLock(worldId);
-		if (current.isEmpty() || !current.get().heldBy(me)) return false;
-		return cloud.refreshLock(worldId, current.get().heartbeatAt(clock.instant()));
+		return locks.heartbeat(worldId);
+	}
+
+	/** Best-effort startup flush of any Lock releases persisted before the previous game closed. */
+	public void releasePendingLocks() {
+		locks.releasePendingLocks();
 	}
 
 	/**
@@ -888,38 +899,13 @@ public final class SessionCoordinator {
 	 * final upload, and on while a Pending Upload keeps it. The game calls this once a minute on a
 	 * thread of its own, so a long download or upload doesn't hold the Heartbeats up.
 	 *
-	 * Also retries releasing any Lock that couldn't be released after an upload.
+	 * Also retries releasing any Lock that couldn't be released after an upload or restore.
 	 *
 	 * @return the worlds whose Lock this player has lost (a friend Took Over); each is reported once
 	 * @throws IOException if a Heartbeat or release couldn't be sent; the others are still tried
 	 */
 	public List<String> heartbeatHeldLocks() throws IOException {
-		List<String> lost = new ArrayList<>();
-		IOException failure = null;
-		for (String worldId : List.copyOf(locksToRelease)) {
-			try {
-				synchronized (locksToRelease) {
-					if (locksToRelease.contains(worldId)) {
-						deleteLock(worldId, me.id());
-						locksToRelease.remove(worldId);
-					}
-				}
-			} catch (IOException e) {
-				if (failure == null) failure = e;
-				else failure.addSuppressed(e);
-			}
-		}
-		for (String worldId : List.copyOf(heldLocks)) {
-			try {
-				// A Lock released meanwhile is no longer in the set: not lost, just let go.
-				if (!heartbeat(worldId) && heldLocks.remove(worldId)) lost.add(worldId);
-			} catch (IOException e) {
-				if (failure == null) failure = e;
-				else failure.addSuppressed(e);
-			}
-		}
-		if (failure != null) throw failure;
-		return lost;
+		return locks.heartbeatHeldLocks();
 	}
 
 	/** A Shared World's Backups, newest first. */
@@ -1045,9 +1031,9 @@ public final class SessionCoordinator {
 	 * nobody starts hosting halfway through; it releases it when done.
 	 */
 	public RestoreResult restoreBackup(String worldId, String backupId) throws IOException {
-		Optional<Lock> held = currentLock(worldId);
+		Optional<Lock> held = locks.current(worldId);
 		if (held.isPresent()) return new RestoreResult.Refused(held.get());
-		Optional<Lock> winner = takeLock(worldId, clock.instant(), false);
+		Optional<Lock> winner = locks.take(worldId, clock.instant(), false, () -> hasUnsavedProgress(worldId));
 		if (winner.isPresent()) return new RestoreResult.Refused(winner.get());
 		try {
 			WorldMetadata previous = cloud.readMetadata(worldId)
@@ -1061,7 +1047,7 @@ public final class SessionCoordinator {
 			}
 			return new RestoreResult.Restored(next, replaced);
 		} finally {
-			releaseLock(worldId);
+			locks.releaseOrQueue(worldId);
 		}
 	}
 
@@ -1086,29 +1072,8 @@ public final class SessionCoordinator {
 		return deletedBytes;
 	}
 
-	private void releaseLock(String worldId) throws IOException {
-		// Forgotten first, so a Heartbeat racing this release can't report the Lock as lost.
-		heldLocks.remove(worldId);
-		deleteLock(worldId, me.id());
-	}
-
-	/** Deletes {@code hostId}'s Lock, every copy of it: they all count as that player's one Lock. */
-	private void deleteLock(String worldId, String hostId) throws IOException {
-		while (cloud.deleteLock(worldId, hostId)) {
-			// The store may hold another copy (see CloudStore.deleteLock).
-		}
-	}
-
-	/**
-	 * The Lock that counts for a world: the earliest one, if several exist. "Earliest" is the cloud
-	 * store's own order (see {@link CloudStore#readLocks}), not the players' clocks, which may disagree.
-	 */
-	private Optional<Lock> currentLock(String worldId) throws IOException {
-		return cloud.readLocks(worldId).stream().findFirst();
-	}
-
 	private WorldStatus status(String worldId) throws IOException {
-		return currentLock(worldId)
+		return locks.current(worldId)
 				.<WorldStatus>map(lock -> isStale(lock)
 						? new WorldStatus.Stale(lock.hostName(), lock.lastHeartbeat())
 						: new WorldStatus.Hosted(lock.hostName(), lock.startedAt()))

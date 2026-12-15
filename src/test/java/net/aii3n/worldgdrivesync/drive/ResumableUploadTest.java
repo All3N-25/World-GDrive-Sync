@@ -81,6 +81,22 @@ class ResumableUploadTest {
 	}
 
 	@Test
+	void resumableUploadRespectsRetryAfterOn429() throws Exception {
+		fake.then(exchange -> {
+			exchange.getResponseHeaders().set("Retry-After", "2");
+			byte[] bytes = "{}".getBytes(java.nio.charset.StandardCharsets.UTF_8);
+			exchange.getResponseHeaders().set("Content-Type", "application/json");
+			exchange.sendResponseHeaders(429, bytes.length);
+			exchange.getResponseBody().write(bytes);
+			exchange.close();
+		}, stored("file-1"));
+
+		assertEquals("file-1", upload().get("id").getAsString());
+		assertEquals(1, pauses.size());
+		assertTrue(pauses.getFirst() >= 2000L, "expected Retry-After >= 2000ms, got " + pauses.getFirst());
+	}
+
+	@Test
 	void anUploadAFullDriveWontStartSaysItIsFullAndIsNotRetried() {
 		fake.refusesToStart = storageFull();
 

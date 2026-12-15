@@ -4,6 +4,7 @@ import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 import net.aii3n.worldgdrivesync.google.GoogleAccount;
 import net.aii3n.worldgdrivesync.google.GoogleAuthException;
+import net.aii3n.worldgdrivesync.io.HttpRetry;
 import net.aii3n.worldgdrivesync.session.CloudStore.BytesProgress;
 import net.aii3n.worldgdrivesync.session.StorageFullException;
 
@@ -11,6 +12,8 @@ import java.io.ByteArrayOutputStream;
 import java.io.FileNotFoundException;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.InterruptedIOException;
+import java.io.OutputStream;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
@@ -21,7 +24,14 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
+import java.time.InstantSource;
 import java.util.UUID;
+import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.ScheduledThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Function;
 import java.util.function.LongConsumer;
 
@@ -39,11 +49,15 @@ final class DriveHttp {
 	/** Resumable upload chunk; Drive wants a multiple of 256 KiB. */
 	private static final int CHUNK = 8 * 1024 * 1024;
 	private static final int ATTEMPTS = 4;
+	private static final Duration DEFAULT_DOWNLOAD_IDLE_TIMEOUT = Duration.ofSeconds(60);
+	private static final ScheduledThreadPoolExecutor DOWNLOAD_TIMEOUT_SCHEDULER = createTimeoutScheduler();
 
 	private final GoogleAccount account;
 	private final String api;
 	private final String uploadApi;
 	private final Pause pause;
+	private final Duration downloadIdleTimeout;
+	private final InstantSource clock = InstantSource.system();
 	private static final System.Logger LOGGER = System.getLogger(DriveHttp.class.getName());
 
 	private final HttpClient http = HttpClient.newBuilder()
@@ -54,8 +68,18 @@ final class DriveHttp {
 			.followRedirects(HttpClient.Redirect.NEVER)
 			.build();
 
+	private static ScheduledThreadPoolExecutor createTimeoutScheduler() {
+		ScheduledThreadPoolExecutor scheduler = new ScheduledThreadPoolExecutor(1, task -> {
+			Thread t = new Thread(task, "WGDS-DownloadTimeout");
+			t.setDaemon(true);
+			return t;
+		});
+		scheduler.setRemoveOnCancelPolicy(true);
+		return scheduler;
+	}
+
 	DriveHttp(GoogleAccount account) {
-		this(account, API, UPLOAD_API, Thread::sleep);
+		this(account, API, UPLOAD_API, Thread::sleep, DEFAULT_DOWNLOAD_IDLE_TIMEOUT);
 	}
 
 	/**
@@ -63,10 +87,19 @@ final class DriveHttp {
 	 * waiting in tests.
 	 */
 	DriveHttp(GoogleAccount account, String api, String uploadApi, Pause pause) {
+		this(account, api, uploadApi, pause, DEFAULT_DOWNLOAD_IDLE_TIMEOUT);
+	}
+
+	DriveHttp(GoogleAccount account, String api, String uploadApi, Pause pause, Duration downloadIdleTimeout) {
 		this.account = account;
 		this.api = api;
 		this.uploadApi = uploadApi;
 		this.pause = pause;
+		this.downloadIdleTimeout = downloadIdleTimeout;
+	}
+
+	long accountGeneration() {
+		return account.sessionGeneration();
 	}
 
 	/** How a back-off waits. */
@@ -184,16 +217,16 @@ final class DriveHttp {
 		return new ResumableUpload(session, zip, size, bytesSent).run();
 	}
 
-	/** Streams a large file to {@code target}, reporting bytes as they arrive; retried from the start on failure. */
+	/** Streams a large file to {@code target}, reporting bytes as they arrive; retried from the start on transient failure. */
 	void downloadLargeFile(String fileId, Path target, BytesProgress progress) throws IOException {
 		long size = Long.parseLong(getJson(api + "/files/" + fileId + "?fields=size").get("size").getAsString());
 		for (int attempt = 1; ; attempt++) {
 			try {
 				streamTo(fileId, target, size, progress);
 				return;
-			} catch (IOException e) {
-				if (attempt >= ATTEMPTS) throw e;
-				backOff(attempt);
+			} catch (RetryableDownloadException e) {
+				if (attempt >= ATTEMPTS) throw e.unwrap();
+				backOff(attempt, e.retryAfterMillis);
 			}
 		}
 	}
@@ -204,14 +237,18 @@ final class DriveHttp {
 		while (true) {
 			String token = accessToken();
 			HttpRequest request = authorized(api + "/files/" + fileId + "?alt=media", token)
-					.timeout(Duration.ofMinutes(5))
+					.timeout(downloadIdleTimeout)
 					.GET().build();
 			HttpResponse<InputStream> response;
 			try {
 				response = http.send(request, HttpResponse.BodyHandlers.ofInputStream());
+			} catch (InterruptedIOException e) {
+				throw e;
 			} catch (InterruptedException e) {
 				Thread.currentThread().interrupt();
-				throw new IOException("Download interrupted", e);
+				throw new InterruptedIOException("Download interrupted");
+			} catch (IOException e) {
+				throw new RetryableDownloadException(e, -1L);
 			}
 			try (InputStream in = response.body()) {
 				int status = response.statusCode();
@@ -220,20 +257,98 @@ final class DriveHttp {
 					renewed = true;
 					continue;
 				}
-				if (status / 100 != 2) throw new IOException("Google Drive refused the download: HTTP " + status);
-				try (var out = Files.newOutputStream(target)) {
-					byte[] buffer = new byte[64 * 1024];
-					long received = 0;
-					progress.onProgress(0, size);
-					for (int n; (n = in.read(buffer)) >= 0; ) {
-						out.write(buffer, 0, n);
-						received += n;
-						progress.onProgress(received, size);
-					}
-					if (received != size) throw new IOException("Download ended early (" + received + " of " + size + " bytes)");
+				if (status / 100 != 2) {
+					byte[] errorBody = readUpTo(in, 64 * 1024);
+					throw mapHttpError(status, errorBody, response, true);
 				}
+				streamBodyWithIdleTimeout(in, target, size, progress);
 				return;
 			}
+		}
+	}
+
+	private void streamBodyWithIdleTimeout(InputStream in, Path target, long size, BytesProgress progress) throws IOException {
+		long timeoutNanos = Math.max(1L, downloadIdleTimeout.toNanos());
+		AtomicLong lastActivityNanos = new AtomicLong(System.nanoTime());
+		AtomicBoolean timedOut = new AtomicBoolean();
+		AtomicBoolean finished = new AtomicBoolean();
+		AtomicReference<ScheduledFuture<?>> watchdog = new AtomicReference<>();
+
+		Runnable checkIdle = new Runnable() {
+			@Override
+			public void run() {
+				if (finished.get()) return;
+				long elapsed = System.nanoTime() - lastActivityNanos.get();
+				if (elapsed >= timeoutNanos) {
+					timedOut.set(true);
+					try {
+						in.close();
+					} catch (IOException ignored) {
+					}
+				} else {
+					ScheduledFuture<?> next = DOWNLOAD_TIMEOUT_SCHEDULER.schedule(this, timeoutNanos - elapsed, TimeUnit.NANOSECONDS);
+					watchdog.set(next);
+					if (finished.get()) next.cancel(false);
+				}
+			}
+		};
+		watchdog.set(DOWNLOAD_TIMEOUT_SCHEDULER.schedule(checkIdle, timeoutNanos, TimeUnit.NANOSECONDS));
+
+		try (OutputStream out = Files.newOutputStream(target)) {
+			byte[] buffer = new byte[64 * 1024];
+			long received = 0;
+			progress.onProgress(0, size);
+			while (true) {
+				int n;
+				try {
+					n = in.read(buffer);
+				} catch (InterruptedIOException e) {
+					throw e;
+				} catch (IOException e) {
+					if (timedOut.get()) {
+						throw new RetryableDownloadException(
+								new IOException("Download stalled after " + downloadIdleTimeout, e), -1L);
+					}
+					throw new RetryableDownloadException(e, -1L);
+				}
+				lastActivityNanos.set(System.nanoTime());
+				if (n < 0) break;
+				out.write(buffer, 0, n);
+				received += n;
+				progress.onProgress(received, size);
+			}
+			if (received != size) {
+				if (timedOut.get()) {
+					throw new RetryableDownloadException(new IOException("Download stalled after " + downloadIdleTimeout), -1L);
+				}
+				throw new RetryableDownloadException(
+						new IOException("Download ended early (" + received + " of " + size + " bytes)"), -1L);
+			}
+		} finally {
+			finished.set(true);
+			ScheduledFuture<?> scheduled = watchdog.get();
+			if (scheduled != null) scheduled.cancel(false);
+		}
+	}
+
+	private static byte[] readUpTo(InputStream in, int limit) {
+		try {
+			return in.readNBytes(limit);
+		} catch (IOException ignored) {
+			return new byte[0];
+		}
+	}
+
+	private static final class RetryableDownloadException extends IOException {
+		final long retryAfterMillis;
+
+		RetryableDownloadException(IOException cause, long retryAfterMillis) {
+			super(cause.getMessage(), cause);
+			this.retryAfterMillis = retryAfterMillis;
+		}
+
+		IOException unwrap() {
+			return getCause() instanceof IOException io ? io : this;
 		}
 	}
 
@@ -273,6 +388,8 @@ final class DriveHttp {
 					HttpResponse<byte[]> response;
 					try {
 						response = put(range, body);
+					} catch (InterruptedIOException e) {
+						throw e;
 					} catch (IOException e) {
 						backOffOrGiveUp(++failures, e);
 						recovering = true;
@@ -297,10 +414,10 @@ final class DriveHttp {
 						continue;
 					}
 					if (status == 404 || status == 410) throw new IOException("Drive dropped the upload; try again");
-					if (storageFull(status, response)) throw new StorageFullException(new IOException("Drive refused the upload: " + describe(response)));
+					if (storageFull(status, response.body())) throw new StorageFullException(new IOException("Drive refused the upload: " + describe(response)));
 					IOException refused = new IOException("Drive refused the upload: " + describe(response));
-					if (!retryable(status, response)) throw refused;
-					backOffOrGiveUp(++failures, refused);
+					if (!retryable(status, response.body())) throw refused;
+					backOffOrGiveUp(++failures, refused, response);
 					recovering = true;
 				}
 			}
@@ -308,8 +425,12 @@ final class DriveHttp {
 
 		/** Waits before the next attempt, or throws {@code cause} if that was the last one. */
 		private void backOffOrGiveUp(int failures, IOException cause) throws IOException {
+			backOffOrGiveUp(failures, cause, null);
+		}
+
+		private void backOffOrGiveUp(int failures, IOException cause, HttpResponse<?> response) throws IOException {
 			if (failures >= ATTEMPTS) throw cause;
-			backOff(failures);
+			backOff(failures, response);
 		}
 
 		private int chunkLength(long offset) {
@@ -340,7 +461,7 @@ final class DriveHttp {
 				return http.send(request, HttpResponse.BodyHandlers.ofByteArray());
 			} catch (InterruptedException e) {
 				Thread.currentThread().interrupt();
-				throw new IOException("Upload interrupted", e);
+				throw new InterruptedIOException("Upload interrupted");
 			}
 		}
 
@@ -368,9 +489,11 @@ final class DriveHttp {
 			HttpResponse<byte[]> response;
 			try {
 				response = http.send(request.apply(token).timeout(Duration.ofSeconds(60)).build(), HttpResponse.BodyHandlers.ofByteArray());
+			} catch (InterruptedIOException e) {
+				throw e;
 			} catch (InterruptedException e) {
 				Thread.currentThread().interrupt();
-				throw new IOException("Interrupted", e);
+				throw new InterruptedIOException("Interrupted");
 			} catch (IOException e) {
 				if (attempt >= ATTEMPTS) throw e;
 				backOff(attempt);
@@ -383,15 +506,25 @@ final class DriveHttp {
 				renewed = true;
 				continue;
 			}
-			if (retryable(status, response) && attempt < ATTEMPTS) {
-				backOff(attempt);
+			if (retryable(status, response.body()) && attempt < ATTEMPTS) {
+				backOff(attempt, response);
 				continue;
 			}
-			if (status == 404) throw new FileNotFoundException("Google Drive error: " + describe(response));
-			if (status == 409) throw new IdTaken("Google Drive error: " + describe(response));
-			if (storageFull(status, response)) throw new StorageFullException(new IOException("Google Drive error: " + describe(response)));
-			throw new IOException("Google Drive error: " + describe(response));
+			throw mapHttpError(status, response.body(), response, false);
 		}
+	}
+
+	private IOException mapHttpError(int status, byte[] body, HttpResponse<?> response, boolean wrapRetryableDownload) {
+		String described = describe(status, body);
+		if (status == 404) return new FileNotFoundException("Google Drive error: " + described);
+		if (!wrapRetryableDownload && status == 409) return new IdTaken("Google Drive error: " + described);
+		if (storageFull(status, body)) return new StorageFullException(new IOException("Google Drive error: " + described));
+		String prefix = wrapRetryableDownload ? "Google Drive refused the download: " : "Google Drive error: ";
+		IOException error = new IOException(prefix + described);
+		if (wrapRetryableDownload && retryable(status, body)) {
+			return new RetryableDownloadException(error, HttpRetry.retryAfterMillis(response, clock.instant()));
+		}
+		return error;
 	}
 
 	private String accessToken() throws IOException {
@@ -406,39 +539,54 @@ final class DriveHttp {
 		return status == 429 || status / 100 == 5;
 	}
 
-	private static boolean retryable(int status, HttpResponse<byte[]> response) {
+	private static boolean retryable(int status, byte[] body) {
 		if (retryable(status)) return true;
-		return status == 403 && (bodyMentions(response, "rateLimitExceeded") || bodyMentions(response, "userRateLimitExceeded"));
+		return status == 403 && (bodyMentions(body, "rateLimitExceeded") || bodyMentions(body, "userRateLimitExceeded"));
 	}
 
-	private static boolean storageFull(int status, HttpResponse<byte[]> response) {
-		return status == 403 && bodyMentions(response, "storageQuotaExceeded");
+	private static boolean storageFull(int status, byte[] body) {
+		return status == 403 && bodyMentions(body, "storageQuotaExceeded");
 	}
 
 	/** Whether Drive's error answer names {@code reason}. */
-	private static boolean bodyMentions(HttpResponse<byte[]> response, String reason) {
-		return new String(response.body(), StandardCharsets.UTF_8).contains(reason);
+	private static boolean bodyMentions(byte[] body, String reason) {
+		return new String(body, StandardCharsets.UTF_8).contains(reason);
 	}
 
 	private void backOff(int attempt) throws IOException {
-		long millis = (long) (500 * Math.pow(2, attempt - 1) * (0.5 + Math.random()));
+		backOff(attempt, (HttpResponse<?>) null);
+	}
+
+	private void backOff(int attempt, HttpResponse<?> response) throws IOException {
+		sleepMillis(HttpRetry.delayMillis(attempt, response, clock.instant()));
+	}
+
+	private void backOff(int attempt, long retryAfterMillis) throws IOException {
+		sleepMillis(HttpRetry.delayMillis(attempt, retryAfterMillis));
+	}
+
+	private void sleepMillis(long millis) throws IOException {
 		try {
 			pause.sleep(millis);
 		} catch (InterruptedException e) {
 			Thread.currentThread().interrupt();
-			throw new IOException("Interrupted", e);
+			throw new InterruptedIOException("Interrupted");
 		}
 	}
 
 	private static String describe(HttpResponse<byte[]> response) {
-		String body = new String(response.body(), StandardCharsets.UTF_8);
+		return describe(response.statusCode(), response.body());
+	}
+
+	private static String describe(int status, byte[] rawBody) {
+		String body = new String(rawBody, StandardCharsets.UTF_8);
 		try {
 			JsonObject error = JsonParser.parseString(body).getAsJsonObject().getAsJsonObject("error");
-			if (error != null && error.has("message")) return "HTTP " + response.statusCode() + " " + error.get("message").getAsString();
+			if (error != null && error.has("message")) return "HTTP " + status + " " + error.get("message").getAsString();
 		} catch (RuntimeException ignored) {
 			// not JSON
 		}
-		return "HTTP " + response.statusCode();
+		return "HTTP " + status;
 	}
 
 	private static JsonObject json(HttpResponse<byte[]> response) throws IOException {

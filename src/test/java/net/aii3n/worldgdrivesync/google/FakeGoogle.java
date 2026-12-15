@@ -16,6 +16,8 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicInteger;
 
 /**
@@ -30,15 +32,38 @@ final class FakeGoogle implements AutoCloseable {
 	static final String ACCOUNT_EMAIL = "shared-worlds@example.com";
 
 	private final HttpServer server;
+	private final ExecutorService executor;
 	final List<String> revokedTokens = new CopyOnWriteArrayList<>();
 	volatile String expectedCodeChallenge;
 	/** Access tokens issued from the refresh token are "refreshed-1", "refreshed-2", ... */
 	final AtomicInteger refreshes = new AtomicInteger();
 	/** Set when the refresh token is revoked elsewhere (e.g. from the Google account's security page). */
 	volatile boolean refreshTokenRevoked;
+	volatile Hook beforeNextRefresh;
+
+	@FunctionalInterface
+	interface Hook {
+		void run() throws Exception;
+	}
+
+	static final class StatusException extends Exception {
+		final int status;
+		final String body;
+
+		StatusException(int status, String body) {
+			this.status = status;
+			this.body = body;
+		}
+	}
 
 	FakeGoogle() throws IOException {
 		server = HttpServer.create(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0), 0);
+		executor = Executors.newCachedThreadPool(r -> {
+			Thread t = new Thread(r);
+			t.setDaemon(true);
+			return t;
+		});
+		server.setExecutor(executor);
 		server.createContext("/token", this::token);
 		server.createContext("/about", this::about);
 		server.createContext("/revoke", this::revoke);
@@ -61,6 +86,18 @@ final class FakeGoogle implements AutoCloseable {
 				&& form.get("code_verifier") != null
 				&& challengeOf(form.get("code_verifier")).equals(expectedCodeChallenge);
 		if ("refresh_token".equals(form.get("grant_type"))) {
+			Hook hook = beforeNextRefresh;
+			beforeNextRefresh = null;
+			if (hook != null) {
+				try {
+					hook.run();
+				} catch (StatusException status) {
+					respond(exchange, status.status, status.body);
+					return;
+				} catch (Exception e) {
+					throw new IOException(e);
+				}
+			}
 			if (REFRESH_TOKEN.equals(form.get("refresh_token")) && !refreshTokenRevoked) {
 				respond(exchange, 200, """
 						{"access_token":"refreshed-%d","expires_in":3599,"scope":"https://www.googleapis.com/auth/drive.file","token_type":"Bearer"}
@@ -127,5 +164,6 @@ final class FakeGoogle implements AutoCloseable {
 	@Override
 	public void close() {
 		server.stop(0);
+		executor.shutdownNow();
 	}
 }

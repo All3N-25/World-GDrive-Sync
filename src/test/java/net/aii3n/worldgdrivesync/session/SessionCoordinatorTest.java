@@ -21,6 +21,9 @@ import java.util.Comparator;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.Stream;
@@ -1915,6 +1918,486 @@ class SessionCoordinatorTest {
 
 		assertEquals("Alice", assertInstanceOf(RestoreResult.Refused.class, result).heldBy().hostName());
 		assertEquals(2, cloud.metadata(shared.id()).revision());
+	}
+
+	@Test
+	void takeLockFailsInsteadOfAllowingSplitBrainWhenOwnLockVanishesDuringSettle(@TempDir Path bobsSharedsaves) throws Exception {
+		SharedWorld shared = coordinator().share(singleplayerWorld("Survival"), "Survival", ProgressListener.NONE);
+		cloud.beforeNext(InMemoryCloudStore.Call.LOCK_WRITE, () ->
+				cloud.beforeNext(InMemoryCloudStore.Call.LOCK_READ, () -> cloud.deleteLock(shared.id(), ALICE.id())));
+
+		assertThrows(IOException.class, () -> coordinator().play(shared.id(), ProgressListener.NONE));
+
+		assertInstanceOf(PlayResult.Ready.class, friend(bobsSharedsaves).play(shared.id(), ProgressListener.NONE));
+	}
+
+	@Test
+	@org.junit.jupiter.api.Timeout(value = 10, threadMode = org.junit.jupiter.api.Timeout.ThreadMode.SEPARATE_THREAD)
+	void heartbeatAbaRaceDoesNotDropNewSessionsHeartbeatOrReportFalseLockLoss() throws Exception {
+		SharedWorld shared = coordinator().share(singleplayerWorld("Survival"), "Survival", ProgressListener.NONE);
+
+		CountDownLatch inRead = new CountDownLatch(1);
+		CountDownLatch proceed = new CountDownLatch(1);
+		AtomicBoolean pauseNextHeartbeatRead = new AtomicBoolean(true);
+		CloudStore pausingCloud = new CloudStoreDelegate(cloud) {
+			@Override
+			public List<Lock> readLocks(String worldId) throws IOException {
+				if (Thread.currentThread().getName().equals("test-heartbeat")
+						&& pauseNextHeartbeatRead.compareAndSet(true, false)) {
+					inRead.countDown();
+					try {
+						proceed.await(5, TimeUnit.SECONDS);
+					} catch (InterruptedException e) {
+						Thread.currentThread().interrupt();
+					}
+					return List.of();
+				}
+				return super.readLocks(worldId);
+			}
+		};
+		SessionCoordinator sharedAlice = new SessionCoordinator(pausingCloud, clock, sharedsaves, ALICE);
+		sharedAlice.play(shared.id(), ProgressListener.NONE);
+
+		CompletableFuture<List<String>> hbResult = new CompletableFuture<>();
+		Thread hbThread = new Thread(() -> {
+			try {
+				hbResult.complete(sharedAlice.heartbeatHeldLocks());
+			} catch (Throwable t) {
+				hbResult.completeExceptionally(t);
+			}
+		}, "test-heartbeat");
+		hbThread.setDaemon(true);
+		hbThread.start();
+		assertTrue(inRead.await(5, TimeUnit.SECONDS));
+
+		sharedAlice.quit(shared.id(), ProgressListener.NONE);
+		clock.advance(Duration.ofMinutes(1));
+		Instant session2Start = clock.instant();
+		assertInstanceOf(PlayResult.Ready.class, sharedAlice.play(shared.id(), ProgressListener.NONE));
+
+		proceed.countDown();
+		assertEquals(List.of(), hbResult.get(5, TimeUnit.SECONDS), "must not report false Lock loss for Session 2");
+
+		clock.advance(Duration.ofMinutes(1));
+		assertEquals(List.of(), sharedAlice.heartbeatHeldLocks());
+		Lock lock = cloud.readLocks(shared.id()).getFirst();
+		assertEquals(session2Start, lock.startedAt());
+		assertEquals(session2Start.plus(Duration.ofMinutes(1)), lock.lastHeartbeat());
+	}
+
+	@Test
+	@org.junit.jupiter.api.Timeout(value = 10, threadMode = org.junit.jupiter.api.Timeout.ThreadMode.SEPARATE_THREAD)
+	void delayedHeartbeatRefreshDoesNotOverwriteNewSessionsStartedAt() throws Exception {
+		SharedWorld shared = coordinator().share(singleplayerWorld("Survival"), "Survival", ProgressListener.NONE);
+		CountDownLatch inRefresh = new CountDownLatch(1);
+		CountDownLatch proceed = new CountDownLatch(1);
+		CloudStore pausingCloud = new CloudStoreDelegate(cloud) {
+			@Override
+			public boolean refreshLock(String worldId, Lock lock) throws IOException {
+				inRefresh.countDown();
+				try {
+					proceed.await(5, TimeUnit.SECONDS);
+				} catch (InterruptedException e) {
+					Thread.currentThread().interrupt();
+				}
+				return super.refreshLock(worldId, lock);
+			}
+		};
+		SessionCoordinator alice = new SessionCoordinator(pausingCloud, clock, sharedsaves, ALICE);
+		alice.play(shared.id(), ProgressListener.NONE);
+
+		CompletableFuture<List<String>> hbResult = new CompletableFuture<>();
+		Thread hbThread = Thread.ofPlatform().daemon().start(() -> {
+			try {
+				hbResult.complete(alice.heartbeatHeldLocks());
+			} catch (Throwable t) {
+				hbResult.completeExceptionally(t);
+			}
+		});
+		assertTrue(inRefresh.await(5, TimeUnit.SECONDS));
+
+		alice.quit(shared.id(), ProgressListener.NONE);
+		clock.advance(Duration.ofMinutes(2));
+		Instant session2Start = clock.instant();
+		alice.play(shared.id(), ProgressListener.NONE);
+
+		proceed.countDown();
+		assertEquals(List.of(), hbResult.get(5, TimeUnit.SECONDS));
+
+		assertEquals(session2Start, cloud.readLocks(shared.id()).getFirst().startedAt());
+	}
+
+	@Test
+	void restoreBackupSucceedsAndQueuesLockReleaseWhenDeleteFails(@TempDir Path bobsSharedsaves) throws Exception {
+		SharedWorld shared = coordinator().share(singleplayerWorld("Survival"), "Survival", ProgressListener.NONE);
+		hostASession(coordinator(), shared.id(), "chunks with Alice's house");
+		Backup backup = coordinator().backups(shared.id()).getFirst();
+		SessionCoordinator bob = friend(bobsSharedsaves);
+		cloud.failLockDeletes();
+
+		RestoreResult result = bob.restoreBackup(shared.id(), backup.id());
+
+		assertInstanceOf(RestoreResult.Restored.class, result);
+		assertEquals(List.of("Bob"), cloud.lockHolders(shared.id()));
+		cloud.lockDeletesWork();
+		bob.heartbeatHeldLocks();
+		assertEquals(List.of(), cloud.lockHolders(shared.id()));
+	}
+
+	@Test
+	void restoreBackupFailureIsNotMaskedByLockDeleteFailureAndQueuesRelease(@TempDir Path bobsSharedsaves) throws Exception {
+		SharedWorld shared = coordinator().share(singleplayerWorld("Survival"), "Survival", ProgressListener.NONE);
+		SessionCoordinator bob = friend(bobsSharedsaves);
+		cloud.failLockDeletes();
+
+		IOException failure = assertThrows(IOException.class, () -> bob.restoreBackup(shared.id(), "missing-backup"));
+
+		assertTrue(failure.getMessage().contains("missing-backup"), "original failure preserved: " + failure.getMessage());
+		cloud.lockDeletesWork();
+		bob.heartbeatHeldLocks();
+		assertEquals(List.of(), cloud.lockHolders(shared.id()));
+	}
+
+	@Test
+	void failedPlayDownloadWithFailedLockDeleteQueuesLockForRetry(@TempDir Path bobsSharedsaves) throws Exception {
+		SharedWorld shared = coordinator().share(singleplayerWorld("Survival"), "Survival", ProgressListener.NONE);
+		SessionCoordinator bob = friend(bobsSharedsaves);
+		cloud.failDownloads();
+		cloud.failLockDeletes();
+
+		assertThrows(IOException.class, () -> bob.play(shared.id(), ProgressListener.NONE));
+		assertEquals(List.of("Bob"), cloud.lockHolders(shared.id()));
+
+		cloud.lockDeletesWork();
+		bob.heartbeatHeldLocks();
+		assertEquals(List.of(), cloud.lockHolders(shared.id()));
+	}
+
+	@Test
+	void failedTakeLockWriteDoesNotDropQueuedLockReleaseFromEarlierQuit() throws Exception {
+		SessionCoordinator alice = coordinator();
+		SharedWorld shared = alice.share(singleplayerWorld("Survival"), "Survival", ProgressListener.NONE);
+		alice.play(shared.id(), ProgressListener.NONE);
+		cloud.failLockDeletes();
+		alice.quit(shared.id(), ProgressListener.NONE);
+
+		cloud.failLockWrites();
+		assertThrows(IOException.class, () -> alice.play(shared.id(), ProgressListener.NONE));
+
+		cloud.lockWritesWork();
+		cloud.lockDeletesWork();
+		alice.heartbeatHeldLocks();
+		assertEquals(List.of(), cloud.lockHolders(shared.id()));
+	}
+
+	@Test
+	void queuedLockReleasePersistsAcrossCoordinatorRestartAndCleansUpDiskFile() throws Exception {
+		SessionCoordinator alice = coordinator();
+		SharedWorld shared = alice.share(singleplayerWorld("Survival"), "Survival", ProgressListener.NONE);
+		alice.play(shared.id(), ProgressListener.NONE);
+		cloud.failLockDeletes();
+		alice.quit(shared.id(), ProgressListener.NONE);
+		assertEquals(List.of("Alice"), cloud.lockHolders(shared.id()));
+
+		SessionCoordinator afterRestart = coordinator();
+		cloud.lockDeletesWork();
+		afterRestart.heartbeatHeldLocks();
+
+		assertEquals(List.of(), cloud.lockHolders(shared.id()));
+		try (Stream<Path> entries = Files.list(sharedsaves)) {
+			assertEquals(List.of(sharedsaves.resolve(shared.id())), entries.toList());
+		}
+	}
+
+	@Test
+	void retryPendingUploadDoesNotLeakHeartbeatedLockWhenCloudRevisionAdvancesMidRetry(@TempDir Path bobsSharedsaves) throws Exception {
+		SessionCoordinator alice = coordinator();
+		SharedWorld shared = alice.share(singleplayerWorld("Survival"), "Survival", ProgressListener.NONE);
+		LocalCopy alices = ((PlayResult.Ready) alice.play(shared.id(), ProgressListener.NONE)).localCopy();
+		write(alices.folder().resolve("region/r.0.0.mca"), "Alice pending");
+		cloud.failUploads();
+		assertThrows(IOException.class, () -> alice.quit(shared.id(), ProgressListener.NONE));
+		cloud.uploadsWork();
+		cloud.deleteLock(shared.id(), ALICE.id());
+		SessionCoordinator bob = friend(bobsSharedsaves);
+		AtomicBoolean advanced = new AtomicBoolean();
+		CloudStore racingCloud = new CloudStoreDelegate(cloud) {
+			@Override
+			public Optional<WorldMetadata> readMetadata(String worldId) throws IOException {
+				if (cloud.lockHolders(worldId).contains("Alice") && advanced.compareAndSet(false, true)) {
+					cloud.deleteLock(worldId, ALICE.id());
+					LocalCopy bobs = ((PlayResult.Ready) bob.play(worldId, ProgressListener.NONE)).localCopy();
+					write(bobs.folder().resolve("region/r.0.0.mca"), "Bob rev 2");
+					clock.advance(Duration.ofMinutes(1));
+					bob.quit(worldId, ProgressListener.NONE);
+					cloud.writeLock(worldId, Lock.takenBy(ALICE, clock.instant()));
+				}
+				return super.readMetadata(worldId);
+			}
+		};
+		SessionCoordinator racingAlice = new SessionCoordinator(racingCloud, clock, sharedsaves, ALICE);
+		assertThrows(IOException.class, () -> racingAlice.retryPendingUpload(shared.id(), ProgressListener.NONE));
+
+		assertEquals(List.of(), cloud.lockHolders(shared.id()), "newly taken Lock must be released when revision advanced");
+		clock.advance(Duration.ofMinutes(1));
+		assertEquals(List.of(), racingAlice.heartbeatHeldLocks());
+	}
+
+	@Test
+	void leaveWithoutPlayingOfflineDoesNotMarkUnplayedLocalCopyAsPendingUpload() throws Exception {
+		SessionCoordinator alice = coordinator();
+		SharedWorld shared = alice.share(singleplayerWorld("Survival"), "Survival", ProgressListener.NONE);
+		alice.play(shared.id(), ProgressListener.NONE);
+
+		cloud.failLockReads();
+		cloud.failLockDeletes();
+		cloud.failMetadataReads();
+		assertThrows(IOException.class, () -> alice.leaveWithoutPlaying(shared.id()));
+
+		assertEquals(List.of(), alice.pendingUploads());
+		assertFalse(alice.localCopy(shared.id()).orElseThrow().pendingUpload());
+		cloud.lockReadsWork();
+		cloud.lockDeletesWork();
+		cloud.metadataReadsWork();
+		alice.heartbeatHeldLocks();
+		assertEquals(List.of(), cloud.lockHolders(shared.id()));
+	}
+
+	@Test
+	void leaveWithoutPlayingAfterTakeoverDoesNotMarkUnplayedLocalCopyAsPendingUpload(@TempDir Path bobsSharedsaves) throws Exception {
+		SessionCoordinator alice = coordinator();
+		SharedWorld shared = alice.share(singleplayerWorld("Survival"), "Survival", ProgressListener.NONE);
+		alice.play(shared.id(), ProgressListener.NONE);
+		clock.advance(Duration.ofMinutes(10));
+		SessionCoordinator bob = friend(bobsSharedsaves);
+		assertInstanceOf(PlayResult.Ready.class, bob.takeOver(shared.id(), ProgressListener.NONE));
+
+		alice.leaveWithoutPlaying(shared.id());
+
+		assertEquals(List.of(), alice.pendingUploads());
+		assertFalse(alice.localCopy(shared.id()).orElseThrow().pendingUpload());
+		assertEquals(List.of("Bob"), cloud.lockHolders(shared.id()));
+	}
+
+	@Test
+	@org.junit.jupiter.api.Timeout(value = 10, threadMode = org.junit.jupiter.api.Timeout.ThreadMode.SEPARATE_THREAD)
+	void heartbeatDeletingWorldALockDoesNotBlockTakeLockOnWorldB() throws Exception {
+		SharedWorld worldA = coordinator().share(singleplayerWorld("WorldA"), "WorldA", ProgressListener.NONE);
+		SharedWorld worldB = coordinator().share(singleplayerWorld("WorldB"), "WorldB", ProgressListener.NONE);
+		CountDownLatch deleteStarted = new CountDownLatch(1);
+		CountDownLatch allowDeleteFinish = new CountDownLatch(1);
+		CloudStore slowDeleteCloud = new CloudStoreDelegate(cloud) {
+			@Override
+			public boolean deleteLock(String worldId, String hostId) throws IOException {
+				if (worldId.equals(worldA.id())) {
+					deleteStarted.countDown();
+					try {
+						allowDeleteFinish.await(5, TimeUnit.SECONDS);
+					} catch (InterruptedException e) {
+						Thread.currentThread().interrupt();
+					}
+				}
+				return super.deleteLock(worldId, hostId);
+			}
+		};
+		SessionCoordinator alice = new SessionCoordinator(slowDeleteCloud, clock, sharedsaves, ALICE);
+		alice.play(worldA.id(), ProgressListener.NONE);
+		cloud.failLockDeletes();
+		alice.quit(worldA.id(), ProgressListener.NONE);
+		cloud.lockDeletesWork();
+
+		Thread hbThread = Thread.ofPlatform().daemon().start(() -> {
+			try {
+				alice.heartbeatHeldLocks();
+			} catch (IOException ignored) {
+			}
+		});
+		assertTrue(deleteStarted.await(5, TimeUnit.SECONDS));
+
+		CompletableFuture<PlayResult> worldBPlay = CompletableFuture.supplyAsync(() -> {
+			try {
+				return alice.play(worldB.id(), ProgressListener.NONE);
+			} catch (IOException e) {
+				throw new RuntimeException(e);
+			}
+		});
+		assertInstanceOf(PlayResult.Ready.class, worldBPlay.get(4, TimeUnit.SECONDS));
+		allowDeleteFinish.countDown();
+		hbThread.join(5000);
+	}
+
+	@Test
+	void keepAsUnmergedBackupDoesNotCreateDuplicateOnLostResponseRetry(@TempDir Path bobsSharedsaves) throws Exception {
+		SharedWorld shared = coordinator().share(singleplayerWorld("Survival"), "Survival", ProgressListener.NONE);
+		leaveAPendingUploadThenLetBobTakeOverAndUpload(shared.id(), bobsSharedsaves);
+
+		AtomicBoolean dropNextBackupReply = new AtomicBoolean(true);
+		CloudStore droppingBackupCloud = new CloudStoreDelegate(cloud) {
+			@Override
+			public Backup uploadBackup(String worldId, Path zip, BackupLabel label, java.util.function.LongConsumer bytesSent) throws IOException {
+				Backup stored = super.uploadBackup(worldId, zip, label, bytesSent);
+				if (dropNextBackupReply.compareAndSet(true, false)) {
+					throw new IOException("Lost HTTP 200 after uploadBackup committed (simulated)");
+				}
+				return stored;
+			}
+		};
+		SessionCoordinator alice = new SessionCoordinator(droppingBackupCloud, clock, sharedsaves, ALICE);
+
+		assertThrows(IOException.class, () -> alice.retryPendingUpload(shared.id(), ProgressListener.NONE));
+		assertEquals(1, unmergedBackups(shared.id()).size());
+
+		cloud.setFreeSpace(0);
+		RetryResult result = alice.retryPendingUpload(shared.id(), ProgressListener.NONE);
+
+		Backup kept = assertInstanceOf(RetryResult.KeptAsUnmergedBackup.class, result).backup();
+		assertEquals(1, unmergedBackups(shared.id()).size(), "must not upload a duplicate Unmerged Backup");
+		assertEquals(unmergedBackups(shared.id()).getFirst().id(), kept.id());
+		assertEquals(List.of(), alice.pendingUploads());
+		assertEquals(2, alice.localCopy(shared.id()).orElseThrow().revision());
+	}
+
+	@Test
+	void keepAsUnmergedBackupViaPlayDoesNotCreateDuplicateEvenWithFreeSpace(@TempDir Path bobsSharedsaves) throws Exception {
+		SharedWorld shared = coordinator().share(singleplayerWorld("Survival"), "Survival", ProgressListener.NONE);
+		leaveAPendingUploadThenLetBobTakeOverAndUpload(shared.id(), bobsSharedsaves);
+
+		AtomicBoolean dropNextBackupReply = new AtomicBoolean(true);
+		CloudStore droppingBackupCloud = new CloudStoreDelegate(cloud) {
+			@Override
+			public Backup uploadBackup(String worldId, Path zip, BackupLabel label, java.util.function.LongConsumer bytesSent) throws IOException {
+				Backup stored = super.uploadBackup(worldId, zip, label, bytesSent);
+				if (dropNextBackupReply.compareAndSet(true, false)) {
+					throw new IOException("Lost HTTP 200 after uploadBackup committed (simulated)");
+				}
+				return stored;
+			}
+		};
+		SessionCoordinator alice = new SessionCoordinator(droppingBackupCloud, clock, sharedsaves, ALICE);
+
+		assertThrows(IOException.class, () -> alice.play(shared.id(), ProgressListener.NONE));
+		assertEquals(1, unmergedBackups(shared.id()).size());
+
+		PlayResult.Ready ready = assertInstanceOf(PlayResult.Ready.class, alice.play(shared.id(), ProgressListener.NONE));
+		assertEquals(1, unmergedBackups(shared.id()).size(), "play retry must not upload a duplicate Unmerged Backup");
+		assertEquals(unmergedBackups(shared.id()).getFirst().id(), ready.unmergedBackup().orElseThrow().id());
+		assertEquals(2, ready.localCopy().revision());
+	}
+
+	@Test
+	void resetAccountStateClearsHeldLocksPersistedReleasesAndQuotaLag() throws Exception {
+		SessionCoordinator alice = coordinator();
+		SharedWorld w1 = alice.share(singleplayerWorld("W1"), "W1", ProgressListener.NONE);
+		SharedWorld w2 = alice.share(singleplayerWorld("W2"), "W2", ProgressListener.NONE);
+		alice.play(w1.id(), ProgressListener.NONE);
+		alice.play(w2.id(), ProgressListener.NONE);
+		cloud.failLockDeletes();
+		alice.quit(w1.id(), ProgressListener.NONE);
+		assertTrue(Files.exists(sharedsaves.resolve(".wgds-locks-to-release")));
+
+		alice.resetAccountState();
+		assertFalse(Files.exists(sharedsaves.resolve(".wgds-locks-to-release")));
+
+		cloud.lockDeletesWork();
+		assertEquals(List.of(), alice.heartbeatHeldLocks());
+		assertEquals(List.of("Alice"), cloud.lockHolders(w1.id()));
+		assertEquals(List.of("Alice"), cloud.lockHolders(w2.id()));
+	}
+
+	@Test
+	void takeLockCleansUpWhenWriteLockCommitsBeforeReplyDrops() throws Exception {
+		SharedWorld shared = coordinator().share(singleplayerWorld("Survival"), "Survival", ProgressListener.NONE);
+		CloudStore dropAfterWriteLock = new CloudStoreDelegate(cloud) {
+			@Override
+			public void writeLock(String worldId, Lock lock) throws IOException {
+				super.writeLock(worldId, lock);
+				throw new IOException("Lost HTTP 200 after writeLock committed (simulated)");
+			}
+		};
+		SessionCoordinator alice = new SessionCoordinator(dropAfterWriteLock, clock, sharedsaves, ALICE);
+
+		assertThrows(IOException.class, () -> alice.play(shared.id(), ProgressListener.NONE));
+		assertEquals(List.of(), cloud.lockHolders(shared.id()), "committed Lock must not strand on lost writeLock reply");
+	}
+
+	@Test
+	void retryPendingUploadKeepsLockWhenLostReplyReplaceCommittedSentUpload() throws Exception {
+		SessionCoordinator alice = coordinator();
+		SharedWorld shared = alice.share(singleplayerWorld("Survival"), "Survival", ProgressListener.NONE);
+		LocalCopy local = ((PlayResult.Ready) alice.play(shared.id(), ProgressListener.NONE)).localCopy();
+		write(local.folder().resolve("region/r.0.0.mca"), "Alice pending");
+		cloud.failUploads();
+		assertThrows(IOException.class, () -> alice.quit(shared.id(), ProgressListener.NONE));
+		cloud.uploadsWork();
+		cloud.deleteLock(shared.id(), ALICE.id());
+
+		CloudStore dropAndFailAfterReplace = new CloudStoreDelegate(cloud) {
+			@Override
+			public ReplaceResult replaceCurrentSave(String worldId, Path zip, WorldMetadata next, BackupLabel previous,
+					BackupLabel unmergedFallback, java.util.function.LongConsumer bytesSent) throws IOException {
+				super.replaceCurrentSave(worldId, zip, next, previous, unmergedFallback, bytesSent);
+				throw new IOException("Lost HTTP 200 after replace committed (simulated)");
+			}
+		};
+		SessionCoordinator retryAlice = new SessionCoordinator(dropAndFailAfterReplace, clock, sharedsaves, ALICE);
+
+		assertThrows(IOException.class, () -> retryAlice.retryPendingUpload(shared.id(), ProgressListener.NONE));
+		assertEquals(List.of("Alice"), cloud.lockHolders(shared.id()), "Lock must stay held until next retry finishes stored upload");
+		RetryResult recovered = coordinator().retryPendingUpload(shared.id(), ProgressListener.NONE);
+		assertEquals(2, assertInstanceOf(RetryResult.Uploaded.class, recovered).current().revision());
+		assertEquals(List.of(), cloud.lockHolders(shared.id()));
+	}
+
+	@Test
+	void periodicUploadDueIsNotSuppressedByFutureMetadataSavedAtFromAnotherHost(@TempDir Path bobsSharedsaves) throws Exception {
+		SharedWorld shared = coordinator().share(singleplayerWorld("Survival"), "Survival", ProgressListener.NONE);
+		TestClock bobsSkewedClock = new TestClock(SHARED_AT.plus(Duration.ofHours(2)));
+		SessionCoordinator bob = new SessionCoordinator(cloud, bobsSkewedClock, bobsSharedsaves, BOB);
+		LocalCopy bobs = ((PlayResult.Ready) bob.play(shared.id(), ProgressListener.NONE)).localCopy();
+		write(bobs.folder().resolve("region/r.0.0.mca"), "Bob's skewed upload");
+		bob.quit(shared.id(), ProgressListener.NONE);
+
+		clock.advance(Duration.ofMinutes(5));
+		LocalCopy alices = ((PlayResult.Ready) coordinator().play(shared.id(), ProgressListener.NONE)).localCopy();
+		assertFalse(coordinator().periodicUploadDue(shared.id()));
+
+		clock.advance(Settings.DEFAULTS.periodicUploadInterval());
+		assertTrue(coordinator().periodicUploadDue(shared.id()),
+				"future metadata.savedAt() from skewed host must not suppress periodic uploads");
+
+		coordinator().periodicUpload(shared.id(), folder -> WorldZip.copyForUpload(alices.folder(), folder), ProgressListener.NONE);
+		assertFalse(coordinator().periodicUploadDue(shared.id()), "interval resets after this host's own periodic upload");
+
+		clock.advance(Settings.DEFAULTS.periodicUploadInterval());
+		assertTrue(coordinator().periodicUploadDue(shared.id()));
+	}
+
+	private static class CloudStoreDelegate implements CloudStore {
+		private final CloudStore delegate;
+
+		CloudStoreDelegate(CloudStore delegate) {
+			this.delegate = delegate;
+		}
+
+		@Override public StorageQuota storageQuota() throws IOException { return delegate.storageQuota(); }
+		@Override public List<CloudWorld> listWorlds() throws IOException { return delegate.listWorlds(); }
+		@Override public CloudWorld createWorld(String name) throws IOException { return delegate.createWorld(name); }
+		@Override public void deleteWorld(String worldId) throws IOException { delegate.deleteWorld(worldId); }
+		@Override public Optional<WorldMetadata> readMetadata(String worldId) throws IOException { return delegate.readMetadata(worldId); }
+		@Override public long currentSaveSize(String worldId) throws IOException { return delegate.currentSaveSize(worldId); }
+		@Override public void uploadCurrentSave(String worldId, Path zip, WorldMetadata metadata, java.util.function.LongConsumer bytesSent) throws IOException { delegate.uploadCurrentSave(worldId, zip, metadata, bytesSent); }
+		@Override public ReplaceResult replaceCurrentSave(String worldId, Path zip, WorldMetadata next, BackupLabel previous, BackupLabel unmergedFallback, java.util.function.LongConsumer bytesSent) throws IOException { return delegate.replaceCurrentSave(worldId, zip, next, previous, unmergedFallback, bytesSent); }
+		@Override public Backup uploadBackup(String worldId, Path zip, BackupLabel label, java.util.function.LongConsumer bytesSent) throws IOException { return delegate.uploadBackup(worldId, zip, label, bytesSent); }
+		@Override public List<Backup> listBackups(String worldId) throws IOException { return delegate.listBackups(worldId); }
+		@Override public Backup restoreBackup(String worldId, String backupId, WorldMetadata next, BackupLabel previous) throws IOException { return delegate.restoreBackup(worldId, backupId, next, previous); }
+		@Override public void deleteBackup(String worldId, String backupId) throws IOException { delegate.deleteBackup(worldId, backupId); }
+		@Override public long deleteLeftoverIncoming(String worldId) throws IOException { return delegate.deleteLeftoverIncoming(worldId); }
+		@Override public void downloadCurrentSave(String worldId, Path zip, BytesProgress progress) throws IOException { delegate.downloadCurrentSave(worldId, zip, progress); }
+		@Override public void downloadBackup(String worldId, String backupId, Path zip, BytesProgress progress) throws IOException { delegate.downloadBackup(worldId, backupId, zip, progress); }
+		@Override public List<Lock> readLocks(String worldId) throws IOException { return delegate.readLocks(worldId); }
+		@Override public void writeLock(String worldId, Lock lock) throws IOException { delegate.writeLock(worldId, lock); }
+		@Override public boolean refreshLock(String worldId, Lock lock) throws IOException { return delegate.refreshLock(worldId, lock); }
+		@Override public boolean deleteLock(String worldId, String hostId) throws IOException { return delegate.deleteLock(worldId, hostId); }
 	}
 
 	private SessionCoordinator coordinatorMovingWith(LocalCopyFolders.Mover mover) {

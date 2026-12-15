@@ -51,6 +51,7 @@ class DriveCloudStoreTest {
 	private static final class LoopbackDriveV3 implements AutoCloseable {
 		private final HttpServer server;
 		final Map<String, JsonObject> files = new ConcurrentHashMap<>();
+		final Map<String, byte[]> contents = new ConcurrentHashMap<>();
 		final AtomicBoolean dropNextDeleteReply = new AtomicBoolean();
 		final AtomicBoolean dropNextPatchReply = new AtomicBoolean();
 		final AtomicBoolean failNextPatchWithForbidden = new AtomicBoolean();
@@ -69,6 +70,37 @@ class DriveCloudStoreTest {
 		}
 
 		private void handleUpload(HttpExchange ex) throws IOException {
+			String rawQuery = ex.getRequestURI().getRawQuery();
+			String path = ex.getRequestURI().getPath();
+			String uploadType = queryParam(rawQuery, "uploadType");
+			if ("multipart".equals(uploadType)) {
+				String raw = new String(ex.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
+				String contentType = ex.getRequestHeaders().getFirst("Content-Type");
+				String boundary = "--" + contentType.substring(contentType.indexOf("boundary=") + 9);
+				String[] parts = raw.split(java.util.regex.Pattern.quote(boundary));
+				String jsonPart = parts[1].substring(parts[1].indexOf("\r\n\r\n") + 4).trim();
+				String mediaPart = parts[2].substring(parts[2].indexOf("\r\n\r\n") + 4);
+				if (mediaPart.endsWith("\r\n")) mediaPart = mediaPart.substring(0, mediaPart.length() - 2);
+				JsonObject meta = JsonParser.parseString(jsonPart).getAsJsonObject();
+				String id = "f-" + nextId++;
+				meta.addProperty("id", id);
+				meta.addProperty("createdTime", T0.plusSeconds(nextId).toString());
+				files.put(id, meta);
+				contents.put(id, mediaPart.getBytes(StandardCharsets.UTF_8));
+				respond(ex, 200, "{\"id\":\"" + id + "\"}");
+				return;
+			}
+			if ("media".equals(uploadType) && "PATCH".equals(ex.getRequestMethod())) {
+				String fileId = path.substring("/upload/drive/files/".length());
+				byte[] payload = ex.getRequestBody().readAllBytes();
+				if (!files.containsKey(fileId)) {
+					respond(ex, 404, "{\"error\":{\"message\":\"File not found\"}}");
+					return;
+				}
+				contents.put(fileId, payload);
+				respond(ex, 200, "{\"id\":\"" + fileId + "\"}");
+				return;
+			}
 			String body = new String(ex.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
 			JsonObject meta = JsonParser.parseString(body).getAsJsonObject();
 			String id = "f-" + nextId++;
@@ -113,6 +145,18 @@ class DriveCloudStoreTest {
 			if (method.equals("GET") && !rest.isEmpty()) {
 				if (failNextFileGetWithForbidden.compareAndSet(true, false)) {
 					respond(ex, 403, "{\"error\":{\"message\":\"Forbidden GET\"}}");
+					return;
+				}
+				if ("media".equals(queryParam(rawQuery, "alt"))) {
+					byte[] bytes = contents.get(rest);
+					if (bytes == null) {
+						respond(ex, 404, "{\"error\":{\"message\":\"File not found\"}}");
+					} else {
+						ex.getResponseHeaders().set("Content-Type", "application/json");
+						ex.sendResponseHeaders(200, bytes.length);
+						ex.getResponseBody().write(bytes);
+						ex.close();
+					}
 					return;
 				}
 				JsonObject f = files.get(rest);
@@ -215,11 +259,17 @@ class DriveCloudStoreTest {
 				if (parents != null) for (JsonElement e : parents) if (e.getAsString().equals(parent)) has = true;
 				if (!has) return false;
 			}
-			if (q.contains("value='")) {
-				int idx = q.indexOf("value='") + 7;
+			if (q.contains("key='t' and value='")) {
+				int idx = q.indexOf("key='t' and value='") + 19;
 				String type = q.substring(idx, q.indexOf('\'', idx));
 				JsonObject props = f.getAsJsonObject("appProperties");
 				if (props == null || !props.has("t") || !props.get("t").getAsString().equals(type)) return false;
+			}
+			if (q.contains("key='h' and value='")) {
+				int idx = q.indexOf("key='h' and value='") + 19;
+				String host = q.substring(idx, q.indexOf('\'', idx));
+				JsonObject props = f.getAsJsonObject("appProperties");
+				if (props == null || !props.has("h") || !props.get("h").getAsString().equals(host)) return false;
 			}
 			return true;
 		}
@@ -484,6 +534,153 @@ class DriveCloudStoreTest {
 					s -> {});
 			Backup kept = assertInstanceOf(ReplaceResult.KeptAsUnmergedBackup.class, result).unmergedBackup();
 			assertTrue(store.listBackups("w1").stream().anyMatch(b -> b.id().equals(kept.id()) && b.unmerged().isPresent()));
+		}
+	}
+
+	@Test
+	void uploadBackupTruncatesLongUtf8HostNameTo122Bytes(@TempDir Path dir) throws Exception {
+		Path zip = dir.resolve("alice.zip");
+		Files.write(zip, new byte[]{1, 2, 3, 4});
+		try (LoopbackDriveV3 drive = new LoopbackDriveV3()) {
+			DriveCloudStore store = store(drive, dir);
+			drive.seed("w1", "Survival", "root", "world", null, false);
+			drive.seed("bf1", "backups", "w1", "backups", null, false);
+			String longEmojiName = "\uD83D\uDE00".repeat(50);
+
+			Backup uploaded = store.uploadBackup("w1", zip,
+					new BackupLabel(1, T0, Optional.of(new CrashedSession("uuid-alice", longEmojiName, T0))),
+					s -> {});
+
+			String storedName = drive.files.get(uploaded.id()).getAsJsonObject("appProperties").get("un").getAsString();
+			assertTrue(storedName.getBytes(StandardCharsets.UTF_8).length <= 122,
+					"expected <= 122 UTF-8 bytes, got " + storedName.getBytes(StandardCharsets.UTF_8).length);
+			assertEquals("\uD83D\uDE00".repeat(30), storedName);
+		}
+	}
+
+	@Test
+	void switchingGoogleAccountClearsCachedRootId(@TempDir Path dir) throws Exception {
+		Path tokenFile = Files.writeString(dir.resolve("google-token.json"),
+				"{\"refreshToken\":\"refresh-a\",\"accountEmail\":\"a@example.com\"}");
+		try (LoopbackDriveV3 driveA = new LoopbackDriveV3(); LoopbackDriveV3 driveB = new LoopbackDriveV3()) {
+			driveA.seed("root-a", "World GDrive Sync", "drive-root", "root", null, false);
+			driveB.seed("root-b", "World GDrive Sync", "drive-root", "root", null, false);
+			AtomicBoolean accountB = new AtomicBoolean(false);
+			HttpServer server = HttpServer.create(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0), 0);
+			server.createContext("/token", ex -> {
+				ex.getRequestBody().readAllBytes();
+				String tok = accountB.get() ? "tok-b" : "tok-a";
+				byte[] bytes = ("{\"access_token\":\"" + tok + "\",\"refresh_token\":\"refresh-b\",\"expires_in\":3599}")
+						.getBytes(StandardCharsets.UTF_8);
+				ex.getResponseHeaders().set("Content-Type", "application/json");
+				ex.sendResponseHeaders(200, bytes.length);
+				ex.getResponseBody().write(bytes);
+				ex.close();
+			});
+			server.createContext("/revoke", ex -> {
+				ex.getRequestBody().readAllBytes();
+				byte[] bytes = "{}".getBytes(StandardCharsets.UTF_8);
+				ex.sendResponseHeaders(200, bytes.length);
+				ex.getResponseBody().write(bytes);
+				ex.close();
+			});
+			server.createContext("/about", ex -> {
+				ex.getRequestBody().readAllBytes();
+				byte[] bytes = "{\"user\":{\"emailAddress\":\"b@example.com\"}}".getBytes(StandardCharsets.UTF_8);
+				ex.getResponseHeaders().set("Content-Type", "application/json");
+				ex.sendResponseHeaders(200, bytes.length);
+				ex.getResponseBody().write(bytes);
+				ex.close();
+			});
+			server.createContext("/drive/files", ex -> {
+				String auth = ex.getRequestHeaders().getFirst("Authorization");
+				LoopbackDriveV3 target = "Bearer tok-b".equals(auth) ? driveB : driveA;
+				if ("POST".equals(ex.getRequestMethod()) && !ex.getRequestURI().getPath().endsWith("generateIds")) {
+					String body = new String(ex.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
+					JsonObject meta = JsonParser.parseString(body).getAsJsonObject();
+					String parent = meta.has("parents") ? meta.getAsJsonArray("parents").get(0).getAsString() : null;
+					if (parent != null && !target.files.containsKey(parent)) {
+						byte[] err = "{\"error\":{\"message\":\"File not found: parent\"}}".getBytes(StandardCharsets.UTF_8);
+						ex.getResponseHeaders().set("Content-Type", "application/json");
+						ex.sendResponseHeaders(404, err.length);
+						ex.getResponseBody().write(err);
+						ex.close();
+						return;
+					}
+					String id = meta.has("id") ? meta.get("id").getAsString() : "f-new";
+					meta.addProperty("id", id);
+					meta.addProperty("createdTime", T0.toString());
+					target.files.put(id, meta);
+					byte[] ok = meta.toString().getBytes(StandardCharsets.UTF_8);
+					ex.getResponseHeaders().set("Content-Type", "application/json");
+					ex.sendResponseHeaders(200, ok.length);
+					ex.getResponseBody().write(ok);
+					ex.close();
+					return;
+				}
+				target.handleFiles(ex);
+			});
+			server.start();
+			try {
+				String base = "http://127.0.0.1:" + server.getAddress().getPort();
+				GoogleEndpoints endpoints = new GoogleEndpoints(
+						URI.create(base + "/auth"), URI.create(base + "/token"),
+						URI.create(base + "/revoke"), URI.create(base + "/about"));
+				GoogleAccount account = new GoogleAccount(tokenFile, new OAuthClient("cid", "csec"), endpoints);
+				DriveCloudStore store = new DriveCloudStore(new DriveHttp(account, base + "/drive", base + "/upload/drive", ms -> {}), base + "/drive");
+
+				store.createWorld("WorldA");
+				assertTrue(driveA.files.values().stream().anyMatch(f -> "WorldA".equals(f.get("name").getAsString())));
+
+				account.disconnect().get(5, java.util.concurrent.TimeUnit.SECONDS);
+				accountB.set(true);
+				account.signIn(uri -> {
+					String q = uri.getRawQuery();
+					String redirect = null, state = null;
+					for (String part : q.split("&")) {
+						int eq = part.indexOf('=');
+						String k = URLDecoder.decode(part.substring(0, eq), StandardCharsets.UTF_8);
+						String v = URLDecoder.decode(part.substring(eq + 1), StandardCharsets.UTF_8);
+						if ("redirect_uri".equals(k)) redirect = v;
+						if ("state".equals(k)) state = v;
+					}
+					java.net.http.HttpClient.newHttpClient().sendAsync(
+							java.net.http.HttpRequest.newBuilder(URI.create(redirect + "?code=ok&state=" + state)).GET().build(),
+							java.net.http.HttpResponse.BodyHandlers.ofString());
+				}).result().get(5, java.util.concurrent.TimeUnit.SECONDS);
+
+				store.createWorld("WorldB");
+				assertTrue(driveB.files.values().stream().anyMatch(f -> "WorldB".equals(f.get("name").getAsString())));
+			} finally {
+				server.stop(0);
+			}
+		}
+	}
+
+	@Test
+	void writeLockAndRefreshLockEnforceSessionStartedAtAndSupportLegacyLocks(@TempDir Path dir) throws Exception {
+		try (LoopbackDriveV3 drive = new LoopbackDriveV3()) {
+			DriveCloudStore store = store(drive, dir);
+			drive.seed("w1", "Survival", "root", "world", null, false);
+
+			Instant t1 = T0;
+			Instant t2 = T0.plusSeconds(120);
+			net.aii3n.worldgdrivesync.session.Lock lock1 = new net.aii3n.worldgdrivesync.session.Lock("uuid-alice", "Alice", t1, t1);
+			store.writeLock("w1", lock1);
+			assertTrue(store.refreshLock("w1", new net.aii3n.worldgdrivesync.session.Lock("uuid-alice", "Alice", t1, t1.plusSeconds(60))));
+
+			net.aii3n.worldgdrivesync.session.Lock lock2 = new net.aii3n.worldgdrivesync.session.Lock("uuid-alice", "Alice", t2, t2);
+			store.writeLock("w1", lock2);
+			assertFalse(store.refreshLock("w1", new net.aii3n.worldgdrivesync.session.Lock("uuid-alice", "Alice", t1, t1.plusSeconds(90))),
+					"delayed refresh from Session 1 must not overwrite Session 2's Lock");
+			assertEquals(t2, store.readLocks("w1").getFirst().startedAt());
+
+			// Legacy Lock without appProperties.s must still refresh cleanly.
+			drive.seed("legacy-lock", "lock-uuid-bob.json", "w1", "lock", null, false);
+			drive.files.get("legacy-lock").getAsJsonObject("appProperties").addProperty("h", "uuid-bob");
+			drive.contents.put("legacy-lock", ("{\"hostId\":\"uuid-bob\",\"hostName\":\"Bob\",\"startedAt\":\""
+					+ t1 + "\",\"lastHeartbeat\":\"" + t1 + "\"}").getBytes(StandardCharsets.UTF_8));
+			assertTrue(store.refreshLock("w1", new net.aii3n.worldgdrivesync.session.Lock("uuid-bob", "Bob", t1, t1.plusSeconds(30))));
 		}
 	}
 }
