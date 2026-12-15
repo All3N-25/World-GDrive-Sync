@@ -3,7 +3,6 @@ package net.aii3n.worldgdrivesync.client.screen;
 import net.aii3n.worldgdrivesync.session.Backup;
 import net.aii3n.worldgdrivesync.session.SessionCoordinator;
 import net.aii3n.worldgdrivesync.session.SupersededUploadException;
-import net.minecraft.client.gui.screens.AlertScreen;
 import net.minecraft.client.gui.screens.Screen;
 import net.minecraft.network.chat.Component;
 
@@ -37,7 +36,8 @@ public class UploadingScreen extends CoordinatorProgressScreen<Optional<Backup>>
 	@Override
 	protected void onSuccess(Optional<Backup> unmerged) {
 		if (unmerged.isPresent()) {
-			minecraft.gui.setScreen(new AlertScreen(() -> minecraft.gui.setScreen(next),
+			minecraft.gui.setScreen(AlertScreens.back(
+					() -> minecraft.gui.setScreen(next),
 					Component.translatable("world-gdrive-sync.play.unmerged.title"),
 					Component.translatable("world-gdrive-sync.upload.unmerged")));
 			return;

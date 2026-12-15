@@ -3,11 +3,13 @@ package net.aii3n.worldgdrivesync.settings;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
+import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 
 class SettingsFileTest {
 	@TempDir
@@ -103,5 +105,15 @@ class SettingsFileTest {
 
 		Files.writeString(file(), "staleTimeoutMinutes=0\n");
 		assertEquals(Settings.DEFAULTS, new SettingsFile(file()).current());
+	}
+
+	@Test
+	void failedWriteLeavesCurrentSettingsUnchanged() throws Exception {
+		Path blockingParent = Files.writeString(config.resolve("not-a-directory"), "blocker");
+		SettingsFile settings = new SettingsFile(blockingParent.resolve("settings.properties"));
+		Settings updated = Settings.DEFAULTS.withBackupCount(25);
+
+		assertThrows(IOException.class, () -> settings.update(updated));
+		assertEquals(Settings.DEFAULTS, settings.current());
 	}
 }

@@ -3,8 +3,10 @@ package net.aii3n.worldgdrivesync.client.screen;
 import net.aii3n.worldgdrivesync.client.GoogleConnection;
 import net.aii3n.worldgdrivesync.client.SharedWorlds;
 import net.aii3n.worldgdrivesync.client.StorageMessages;
+import net.aii3n.worldgdrivesync.session.DurationFormat;
 import net.aii3n.worldgdrivesync.session.LaunchRetry;
 import net.aii3n.worldgdrivesync.session.SharedWorld;
+import net.aii3n.worldgdrivesync.session.SharedWorldsViewState;
 import net.aii3n.worldgdrivesync.session.StorageWarning;
 import net.aii3n.worldgdrivesync.session.WorldStatus;
 import net.minecraft.ChatFormatting;
@@ -26,7 +28,6 @@ import org.jspecify.annotations.Nullable;
 
 import java.time.Duration;
 import java.time.Instant;
-import java.util.Comparator;
 import java.util.List;
 import java.util.Optional;
 import java.util.function.Consumer;
@@ -42,23 +43,14 @@ public class SharedWorldsScreen extends Screen {
 			Tooltip.create(Component.translatable("world-gdrive-sync.sharedWorlds.playWhileRetrying"));
 	private final Screen lastScreen;
 	private final HeaderAndFooterLayout layout = new HeaderAndFooterLayout(this, 33, 60);
+	private final SharedWorldsViewState view = new SharedWorldsViewState();
 	private @Nullable Button gearButton;
+	private @Nullable MultiLineTextWidget warningWidget;
 	private @Nullable Button playButton;
 	private @Nullable Button backupsButton;
 	private @Nullable Button copyButton;
 	private @Nullable WorldList list;
 	private boolean shownConnected;
-
-	/** Null while loading. */
-	private @Nullable List<SharedWorld> worlds;
-	private @Nullable String loadError;
-	/** Warning if the shared Google account was found nearly full when this list loaded. */
-	private Optional<StorageWarning> storageWarning = Optional.empty();
-	private int loadRequest;
-	/** {@link LaunchRetry#endedCount} when the latest list was asked for. */
-	private long endedCountAtRequest;
-	/** {@link LaunchRetry#endedCount} when the list on screen was asked for. */
-	private long endedCountOfList;
 
 	public SharedWorldsScreen(Screen lastScreen) {
 		super(TITLE);
@@ -73,31 +65,23 @@ public class SharedWorldsScreen extends Screen {
 
 	/** Clears the list and reads it again. */
 	public void refresh() {
-		if (!GoogleConnection.get().account().isConnected()) return;
-		worlds = null;
-		loadError = null;
-		storageWarning = Optional.empty();
-		load();
+		if (!GoogleConnection.get().account().isConnected()) {
+			view.clearForDisconnect();
+			if (minecraft != null && width > 0) rebuildWidgets();
+			return;
+		}
+		requestListing(view.beginRefresh(SharedWorlds.get().launchRetry().endedCount()));
 		if (minecraft != null && width > 0) rebuildWidgets();
 	}
 
 	/** Reads the list again, leaving what is on screen until the answer arrives. */
 	private void load() {
-		int request = ++loadRequest;
-		long endedCount = SharedWorlds.get().launchRetry().endedCount();
-		endedCountAtRequest = endedCount;
+		requestListing(view.beginReload(SharedWorlds.get().launchRetry().endedCount()));
+	}
+
+	private void requestListing(SharedWorldsViewState.ListingRequest request) {
 		SharedWorlds.get().sharedWorldListing().whenCompleteAsync((result, error) -> {
-			if (request != loadRequest) return;
-			if (error != null) {
-				loadError = SharedWorlds.describe(error);
-				storageWarning = Optional.empty();
-			} else {
-				loadError = null;
-				storageWarning = result.storageWarning();
-				endedCountOfList = endedCount;
-				worlds = result.worlds().stream().sorted(Comparator.comparing(SharedWorld::name, String.CASE_INSENSITIVE_ORDER)).toList();
-			}
-			rebuildWidgets();
+			if (view.applyLoadResult(request, result, error)) rebuildWidgets();
 		}, screenExecutor);
 	}
 
@@ -107,8 +91,12 @@ public class SharedWorldsScreen extends Screen {
 		String selectedId = list != null && list.getSelected() != null ? list.getSelected().world.id() : null;
 		layout.removeChildren();
 		list = null;
+		warningWidget = null;
 		addHeader();
+		updateHeaderHeight();
 
+		List<SharedWorld> worlds = view.worlds();
+		String loadError = view.loadError();
 		if (!shownConnected) {
 			LinearLayout content = layout.addToContents(LinearLayout.vertical().spacing(8));
 			content.defaultCellSetting().alignHorizontallyCenter();
@@ -124,7 +112,7 @@ public class SharedWorldsScreen extends Screen {
 			layout.addToContents(text(Component.translatable("world-gdrive-sync.sharedWorlds.empty")));
 		} else {
 			list = layout.addToContents(new WorldList(minecraft, width, layout.getContentHeight(), layout.getHeaderHeight(), worlds,
-					this::play, endedCountOfList));
+					this::play, view.endedCountOfList()));
 			list.select(selectedId);
 		}
 
@@ -144,7 +132,7 @@ public class SharedWorldsScreen extends Screen {
 				b -> openCopy()).width(126).build());
 		bottomRow.addChild(Button.builder(CommonComponents.GUI_DONE, b -> onClose()).width(54).build());
 		share.active = shownConnected;
-		refresh.active = shownConnected && (worlds != null || loadError != null);
+		refresh.active = view.canRefresh(shownConnected);
 		updatePlayButton();
 		updateBackupsButton();
 		updateCopyButton();
@@ -160,6 +148,7 @@ public class SharedWorldsScreen extends Screen {
 
 	/** The title, with a warning line under it while the shared Google account is nearly full. */
 	private void addHeader() {
+		Optional<StorageWarning> storageWarning = view.storageWarning();
 		if (storageWarning.isEmpty()) {
 			layout.addTitleHeader(TITLE, font);
 			return;
@@ -167,8 +156,23 @@ public class SharedWorldsScreen extends Screen {
 		LinearLayout header = layout.addToHeader(LinearLayout.vertical().spacing(4));
 		header.defaultCellSetting().alignHorizontallyCenter();
 		header.addChild(new StringWidget(TITLE, font));
-		header.addChild(new StringWidget(
-				StorageMessages.nearlyFull(storageWarning.get()).copy().withStyle(ChatFormatting.YELLOW), font));
+		warningWidget = header.addChild(new MultiLineTextWidget(
+				StorageMessages.nearlyFull(storageWarning.get()).copy().withStyle(ChatFormatting.YELLOW), font)
+				.setMaxWidth(warningMaxWidth())
+				.setCentered(true));
+	}
+
+	private void updateHeaderHeight() {
+		if (warningWidget == null) {
+			layout.setHeaderHeight(33);
+			return;
+		}
+		warningWidget.setMaxWidth(warningMaxWidth());
+		layout.setHeaderHeight(Math.max(33, 24 + warningWidget.getHeight() + 8));
+	}
+
+	private int warningMaxWidth() {
+		return Math.max(120, width - 64);
 	}
 
 	private MultiLineTextWidget text(Component message) {
@@ -177,6 +181,7 @@ public class SharedWorldsScreen extends Screen {
 
 	@Override
 	protected void repositionElements() {
+		updateHeaderHeight();
 		if (list != null) list.updateSize(width, layout);
 		layout.arrangeElements();
 		positionGear();
@@ -185,16 +190,18 @@ public class SharedWorldsScreen extends Screen {
 	private void updatePlayButton() {
 		if (playButton == null) return;
 		SharedWorld selected = list != null && list.getSelected() != null ? list.getSelected().world : null;
-		boolean retrying = selected != null && blocksPlay(selected);
-		playButton.active = selected != null && !retrying;
+		if (selected == null) {
+			playButton.active = false;
+			playButton.setTooltip(null);
+			playButton.setMessage(Component.translatable("world-gdrive-sync.sharedWorlds.play"));
+			return;
+		}
+		SharedWorldsViewState.PlayAction action = view.playAction(selected, SharedWorlds.get().launchRetry());
+		boolean retrying = action == SharedWorldsViewState.PlayAction.BLOCKED_BY_RETRY;
+		playButton.active = !retrying;
 		playButton.setTooltip(retrying ? PLAY_WHILE_RETRYING : null);
-		// A Pending Upload goes up before anyone plays on: Play becomes Retry for that world.
-		playButton.setMessage(Component.translatable(selected != null && selected.pendingUpload()
+		playButton.setMessage(Component.translatable(selected.pendingUpload()
 				? "world-gdrive-sync.sharedWorlds.retry" : "world-gdrive-sync.sharedWorlds.play"));
-	}
-
-	private boolean blocksPlay(SharedWorld world) {
-		return SharedWorlds.get().launchRetry().blocksPlay(world.id(), endedCountOfList);
 	}
 
 	private void updateBackupsButton() {
@@ -224,32 +231,35 @@ public class SharedWorldsScreen extends Screen {
 	 * Pending Upload, retries the upload (see {@link RetryUploadScreen}).
 	 */
 	private void play(SharedWorld world) {
-		if (blocksPlay(world)) return;
-		if (world.pendingUpload()) {
-			minecraft.gui.setScreen(new RetryUploadScreen(this, world));
-			return;
+		switch (view.playAction(world, SharedWorlds.get().launchRetry())) {
+			case BLOCKED_BY_RETRY -> {
+			}
+			case RETRY_PENDING_UPLOAD -> minecraft.gui.setScreen(new RetryUploadScreen(this, world));
+			case PLAY -> minecraft.gui.setScreen(new PlayScreen(this, world));
 		}
-		minecraft.gui.setScreen(new PlayScreen(this, world));
 	}
 
 	@Override
 	public void tick() {
-		// A launch retry ended: read how that world stands now.
-		if (shownConnected && SharedWorlds.get().launchRetry().endedCount() != endedCountAtRequest) load();
+		boolean connected = GoogleConnection.get().account().isConnected();
+		if (connected != shownConnected) {
+			if (connected) {
+				refresh();
+			} else {
+				view.clearForDisconnect();
+				rebuildWidgets();
+			}
+			return;
+		}
+		if (view.needsReload(shownConnected, SharedWorlds.get().launchRetry().endedCount())) load();
 		updatePlayButton();
 		updateBackupsButton();
 		updateCopyButton();
-		// Connecting or disconnecting happens elsewhere (settings, or a revoked sign-in found mid-call).
-		boolean connected = GoogleConnection.get().account().isConnected();
-		if (connected != shownConnected) {
-			if (connected) refresh();
-			rebuildWidgets();
-		}
 	}
 
 	private void positionGear() {
 		if (gearButton == null) return;
-		gearButton.setX(width - 24);
+		gearButton.setX(Math.max(4, width - 24));
 		gearButton.setY(6);
 	}
 
@@ -266,19 +276,10 @@ public class SharedWorldsScreen extends Screen {
 		return switch (status) {
 			case WorldStatus.Free free -> Component.translatable("world-gdrive-sync.status.free").withStyle(ChatFormatting.GREEN);
 			case WorldStatus.Hosted hosted -> Component.translatable("world-gdrive-sync.status.hosted",
-					hosted.host(), duration(Duration.between(hosted.since(), Instant.now()))).withStyle(ChatFormatting.GOLD);
+					hosted.host(), DurationFormat.format(Duration.between(hosted.since(), Instant.now()))).withStyle(ChatFormatting.GOLD);
 			case WorldStatus.Stale stale -> Component.translatable("world-gdrive-sync.status.stale",
-					stale.host(), duration(Duration.between(stale.lastSeen(), Instant.now()))).withStyle(ChatFormatting.RED);
+					stale.host(), DurationFormat.format(Duration.between(stale.lastSeen(), Instant.now()))).withStyle(ChatFormatting.RED);
 		};
-	}
-
-	/** "45s", "12m", "2h 5m". */
-	static String duration(Duration duration) {
-		long seconds = Math.max(0, duration.toSeconds());
-		if (seconds < 60) return seconds + "s";
-		long minutes = seconds / 60;
-		if (minutes < 60) return minutes + "m";
-		return minutes / 60 + "h " + minutes % 60 + "m";
 	}
 
 	private static final class WorldList extends ObjectSelectionList<WorldList.Entry> {
@@ -313,7 +314,7 @@ public class SharedWorldsScreen extends Screen {
 
 			@Override
 			public boolean mouseClicked(MouseButtonEvent event, boolean doubleClick) {
-				if (doubleClick) play.accept(world);
+				if (doubleClick && event.isLeftMouse()) play.accept(world);
 				return super.mouseClicked(event, doubleClick);
 			}
 
@@ -329,16 +330,19 @@ public class SharedWorldsScreen extends Screen {
 				graphics.text(minecraft.font, world.name(), x, y, CommonColors.WHITE, false);
 				// The list is older than the end of this world's retry: its Revision and status are out of date.
 				// State first: see LaunchRetry.end.
-				Optional<LaunchRetry.State> retry = SharedWorlds.get().launchRetry().state(world.id());
-				boolean outOfDate = SharedWorlds.get().launchRetry().endedSince(world.id(), endedCountOfList);
+				LaunchRetry launchRetry = SharedWorlds.get().launchRetry();
 				graphics.text(minecraft.font, Component.translatable("world-gdrive-sync.sharedWorlds.revision", world.revision())
 						.append(" · ").append(statusText(world.status())), x, y + 12, CommonColors.LIGHT_GRAY, false);
-				Component upload = retry.map(Entry::retryText).orElseGet(() -> {
-					if (outOfDate) return Component.translatable("world-gdrive-sync.sharedWorlds.loading");
-					return world.pendingUpload()
-							? Component.translatable("world-gdrive-sync.sharedWorlds.pendingUpload").withStyle(ChatFormatting.RED)
-							: null;
-				});
+				Component upload = switch (launchRetry.displayFor(world.id(), world.pendingUpload(), endedCountOfList)) {
+					case LaunchRetry.RowDisplay.Active active -> retryText(active.state());
+					case LaunchRetry.RowDisplay.OutOfDate outOfDate ->
+							Component.translatable("world-gdrive-sync.sharedWorlds.loading");
+					case LaunchRetry.RowDisplay.QueuedWaiting queuedWaiting ->
+							Component.translatable("world-gdrive-sync.sharedWorlds.retryWaiting").withStyle(ChatFormatting.YELLOW);
+					case LaunchRetry.RowDisplay.PendingUpload pending ->
+							Component.translatable("world-gdrive-sync.sharedWorlds.pendingUpload").withStyle(ChatFormatting.RED);
+					case LaunchRetry.RowDisplay.None none -> null;
+				};
 				if (upload != null) graphics.text(minecraft.font, upload, x, y + 22, CommonColors.LIGHT_GRAY, false);
 			}
 

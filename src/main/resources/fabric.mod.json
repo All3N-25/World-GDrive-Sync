@@ -3,17 +3,18 @@
 	"id": "world-gdrive-sync",
 	"version": "${version}",
 	"name": "World-GDrive-Sync",
-	"description": "This is an example description! Tell everyone what your mod is about!",
+	"description": "Shares Minecraft worlds across friends via Google Drive, taking turns hosting with an explicit Lock, Revision history, and automatic Backups.",
 	"authors": [
-		"Me!"
+		"All3N-25"
 	],
 	"contact": {
-		"homepage": "https://fabricmc.net/",
-		"sources": "https://github.com/FabricMC/fabric-example-mod"
+		"homepage": "https://github.com/All3N-25/World-GDrive-Sync",
+		"sources": "https://github.com/All3N-25/World-GDrive-Sync",
+		"issues": "https://github.com/All3N-25/World-GDrive-Sync/issues"
 	},
 	"license": "CC0-1.0",
 	"icon": "assets/world-gdrive-sync/icon.png",
-	"environment": "*",
+	"environment": "client",
 	"entrypoints": {
 		"main": [
 			"net.aii3n.worldgdrivesync.WorldGDriveSync"
@@ -26,7 +27,6 @@
 		]
 	},
 	"mixins": [
-		"world-gdrive-sync.mixins.json",
 		{
 			"config": "world-gdrive-sync.client.mixins.json",
 			"environment": "client"

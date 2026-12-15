@@ -163,6 +163,17 @@ class LaunchRetryTest {
 		retry.run(coordinator, report);
 
 		assertFalse(retry.blocksPlay(worldId, retry.endedCount()));
+		assertEquals(new LaunchRetry.RowDisplay.PendingUpload(), retry.displayFor(worldId, true, retry.endedCount()));
+	}
+
+	@Test
+	void displayForReportsQueuedAndOutOfDateWithoutFlashingPendingUpload() {
+		LaunchRetry queuedRetry = new LaunchRetry();
+		queuedRetry.markQueued();
+		assertEquals(new LaunchRetry.RowDisplay.QueuedWaiting(), queuedRetry.displayFor("w-1", true, 0L));
+		assertEquals(new LaunchRetry.RowDisplay.None(), queuedRetry.displayFor("w-2", false, 0L));
+		queuedRetry.clearQueued();
+		assertEquals(new LaunchRetry.RowDisplay.PendingUpload(), queuedRetry.displayFor("w-1", true, 0L));
 	}
 
 	private void run() {

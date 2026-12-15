@@ -1,6 +1,7 @@
 package net.aii3n.worldgdrivesync.client.screen;
 
 import net.aii3n.worldgdrivesync.WorldGDriveSync;
+import net.aii3n.worldgdrivesync.session.FailureMessages;
 import net.minecraft.ChatFormatting;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.GuiGraphicsExtractor;
@@ -39,19 +40,21 @@ public class ShareWorldScreen extends Screen {
 
 	@Override
 	public void added() {
+		loadError = null;
 		LevelStorageSource saves = minecraft.getLevelSource();
 		try {
 			saves.loadLevelSummaries(saves.findLevelCandidates()).whenCompleteAsync((result, error) -> {
 				if (error != null) {
 					WorldGDriveSync.LOGGER.warn("Couldn't list singleplayer worlds", error);
-					loadError = error.getMessage();
+					loadError = FailureMessages.describe(error);
 				} else {
 					levels = result.stream().filter(l -> !l.isDisabled()).sorted().toList();
 				}
 				rebuildWidgets();
 			}, screenExecutor);
 		} catch (LevelStorageException e) {
-			loadError = e.getMessage();
+			loadError = FailureMessages.describe(e);
+			rebuildWidgets();
 		}
 	}
 
@@ -66,7 +69,7 @@ public class ShareWorldScreen extends Screen {
 		if (loadError != null) {
 			layout.addToContents(text(Component.translatable("world-gdrive-sync.share.loadFailed", loadError).withStyle(ChatFormatting.RED)));
 		} else if (levels == null) {
-			layout.addToContents(text(Component.translatable("world-gdrive-sync.sharedWorlds.loading")));
+			layout.addToContents(text(Component.translatable("world-gdrive-sync.share.loading")));
 		} else if (levels.isEmpty()) {
 			layout.addToContents(text(Component.translatable("world-gdrive-sync.share.noWorlds")));
 		} else {
@@ -152,7 +155,7 @@ public class ShareWorldScreen extends Screen {
 
 			@Override
 			public boolean mouseClicked(MouseButtonEvent event, boolean doubleClick) {
-				if (doubleClick) {
+				if (doubleClick && event.isLeftMouse()) {
 					screen.shareSelected();
 				}
 				return super.mouseClicked(event, doubleClick);

@@ -7,6 +7,7 @@ import net.minecraft.client.gui.components.toasts.SystemToast;
 import net.minecraft.network.chat.Component;
 
 import java.util.List;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
@@ -20,8 +21,8 @@ import java.util.concurrent.TimeUnit;
  */
 final class Heartbeats {
 	private static final long INTERVAL_SECONDS = 60;
-	/** How long the "Lock lost" toast stays up. */
-	private static final SystemToast.SystemToastId LOCK_LOST = new SystemToast.SystemToastId(15_000L);
+	/** Separate toast slot per world so simultaneous Lock-lost notices don't overwrite one another. */
+	private static final ConcurrentHashMap<String, SystemToast.SystemToastId> LOCK_LOST_TOASTS = new ConcurrentHashMap<>();
 
 	private Heartbeats() {
 	}
@@ -44,10 +45,13 @@ final class Heartbeats {
 		try {
 			List<String> lost = SharedWorlds.get().coordinator().heartbeatHeldLocks();
 			for (String worldId : lost) {
-				WorldGDriveSync.LOGGER.warn("Lost the Lock on {}: a friend Took Over after it went Stale", worldId);
-				minecraft.execute(() -> SystemToast.addOrUpdate(minecraft.gui.toastManager(), LOCK_LOST,
+				String worldName = SharedWorlds.get().worldDisplayName(worldId);
+				SystemToast.SystemToastId toastId = LOCK_LOST_TOASTS.computeIfAbsent(worldId,
+						ignored -> new SystemToast.SystemToastId(15_000L));
+				WorldGDriveSync.LOGGER.warn("Lost the Lock on {} ({}): a friend Took Over after it went Stale", worldName, worldId);
+				minecraft.execute(() -> SystemToast.addOrUpdate(minecraft.gui.toastManager(), toastId,
 						Component.translatable("world-gdrive-sync.heartbeat.lockLost.title"),
-						Component.translatable("world-gdrive-sync.heartbeat.lockLost")));
+						Component.translatable("world-gdrive-sync.heartbeat.lockLost", worldName)));
 			}
 		} catch (Exception e) {
 			WorldGDriveSync.LOGGER.warn("Heartbeat failed; will retry in a minute", e);

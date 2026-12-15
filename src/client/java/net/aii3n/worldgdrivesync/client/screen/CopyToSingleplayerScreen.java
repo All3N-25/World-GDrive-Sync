@@ -4,6 +4,7 @@ import net.aii3n.worldgdrivesync.client.SharedWorlds;
 import net.aii3n.worldgdrivesync.session.Backup;
 import net.aii3n.worldgdrivesync.session.CopySource;
 import net.aii3n.worldgdrivesync.session.CrashedSession;
+import net.aii3n.worldgdrivesync.session.FailureMessages;
 import net.aii3n.worldgdrivesync.session.SharedWorld;
 import net.aii3n.worldgdrivesync.session.SingleplayerCopyName;
 import net.aii3n.worldgdrivesync.session.WorldStatus;
@@ -59,10 +60,11 @@ public class CopyToSingleplayerScreen extends Screen {
 	public void added() {
 		if (loading || sources != null) return;
 		loading = true;
+		loadError = null;
 		SharedWorlds.get().run(coordinator -> coordinator.copySources(world.id())).whenCompleteAsync((result, error) -> {
 			loading = false;
 			if (error != null) {
-				loadError = SharedWorlds.describe(error);
+				loadError = FailureMessages.describe(error);
 			} else {
 				sources = result;
 				CopySource.pickInitial(result, preselectedBackupId).ifPresent(initial -> {

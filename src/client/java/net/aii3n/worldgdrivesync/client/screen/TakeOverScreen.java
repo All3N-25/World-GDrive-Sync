@@ -1,5 +1,6 @@
 package net.aii3n.worldgdrivesync.client.screen;
 
+import net.aii3n.worldgdrivesync.session.DurationFormat;
 import net.aii3n.worldgdrivesync.session.Lock;
 import net.aii3n.worldgdrivesync.session.SharedWorld;
 import net.minecraft.client.Minecraft;
@@ -22,7 +23,7 @@ public class TakeOverScreen extends ConfirmScreen {
 		},
 				Component.translatable("world-gdrive-sync.takeOver.title"),
 				Component.translatable("world-gdrive-sync.takeOver.message", world.name(), stale.hostName(),
-						SharedWorldsScreen.duration(Duration.between(stale.lastHeartbeat(), Instant.now()))),
+						DurationFormat.format(Duration.between(stale.lastHeartbeat(), Instant.now()))),
 				Component.translatable("world-gdrive-sync.takeOver.takeOver"),
 				Component.translatable("world-gdrive-sync.takeOver.wait"));
 	}

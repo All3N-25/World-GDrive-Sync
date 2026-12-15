@@ -32,15 +32,15 @@ public final class SettingsFile {
 		return current;
 	}
 
-	/** Makes {@code settings} current and saves them (atomically, so a crash can't half-write them). */
+	/** Makes {@code settings} current after saving them atomically so a failed write leaves current unchanged. */
 	public synchronized void update(Settings settings) throws IOException {
-		current = settings;
 		Properties properties = new Properties();
 		properties.setProperty(PERIODIC_UPLOAD_MINUTES, Long.toString(settings.periodicUploadInterval().toMinutes()));
 		properties.setProperty(BACKUP_COUNT, Integer.toString(settings.backupCount()));
 		properties.setProperty(STALE_TIMEOUT_MINUTES, Long.toString(settings.staleTimeout().toMinutes()));
 		AtomicFile.write(file,
 				out -> properties.store(out, "World GDrive Sync settings (periodicUploadMinutes=0 disables periodic upload)"));
+		current = settings;
 	}
 
 	private static Settings read(Path file) {

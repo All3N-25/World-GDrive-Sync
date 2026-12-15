@@ -8,6 +8,7 @@ import net.aii3n.worldgdrivesync.session.LocalCopy;
 import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
 import net.fabricmc.fabric.api.event.lifecycle.v1.ServerLifecycleEvents;
 import net.minecraft.client.Minecraft;
+import net.minecraft.client.gui.screens.DisconnectedScreen;
 import net.minecraft.client.gui.screens.Screen;
 import net.minecraft.client.gui.screens.TitleScreen;
 import net.minecraft.world.level.storage.LevelResource;
@@ -27,7 +28,17 @@ public final class HostingSession {
 	static void register() {
 		ServerLifecycleEvents.SERVER_STARTED.register(server -> act(Minecraft.getInstance(), STATE.worldStarted(server.getWorldPath(LevelResource.ROOT))));
 		ServerLifecycleEvents.SERVER_STOPPED.register(server -> act(Minecraft.getInstance(), STATE.worldStopped(server.getWorldPath(LevelResource.ROOT))));
-		ClientTickEvents.END_CLIENT_TICK.register(minecraft -> act(minecraft, STATE.tick(minecraft.level != null, minecraft.hasSingleplayerServer(), minecraft.gui.screen() instanceof TitleScreen)));
+		ClientTickEvents.END_CLIENT_TICK.register(minecraft -> act(minecraft,
+				STATE.tick(minecraft.level != null, minecraft.hasSingleplayerServer(), leftLoadingFlow(minecraft.gui.screen()))));
+	}
+
+	private static boolean leftLoadingFlow(@Nullable Screen screen) {
+		if (screen == null) return HostingSessionState.leftLoadingFlow(false, false, false);
+		boolean isMenuExit = screen instanceof TitleScreen
+				|| screen instanceof SharedWorldsScreen
+				|| screen instanceof DisconnectedScreen;
+		boolean isMinecraftScreen = screen.getClass().getName().startsWith("net.minecraft.");
+		return HostingSessionState.leftLoadingFlow(true, isMenuExit, isMinecraftScreen);
 	}
 
 	/**

@@ -7,6 +7,8 @@ import java.nio.file.Path;
 import java.util.Optional;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class HostingSessionStateTest {
 	private static final Path FOLDER = Path.of("sharedsaves", "world-1");
@@ -36,6 +38,21 @@ class HostingSessionStateTest {
 		assertEquals(new Action.ReleaseLock("world-1"), state.tick(false, false, true));
 		assertEquals(NOTHING, state.tick(false, false, true), "only once");
 		assertEquals(Optional.empty(), state.hostedWorldId());
+	}
+
+	@Test
+	void aLoadThatGivesUpOutsideVanillaTitleScreenStillReleasesTheLock() {
+		assertFalse(HostingSessionState.leftLoadingFlow(false, true, true), "null screen must never release");
+		assertFalse(HostingSessionState.leftLoadingFlow(true, false, true), "vanilla loading/prompt stays open");
+		assertTrue(HostingSessionState.leftLoadingFlow(true, false, false), "custom mod title screen counts as menu exit");
+		assertTrue(HostingSessionState.leftLoadingFlow(true, true, true), "vanilla TitleScreen/menu counts as menu exit");
+
+		state.opened("world-2", FOLDER);
+
+		assertEquals(NOTHING, state.tick(false, false, HostingSessionState.leftLoadingFlow(false, false, false)));
+		assertEquals(NOTHING, state.tick(false, false, HostingSessionState.leftLoadingFlow(true, false, true)));
+		assertEquals(new Action.ReleaseLock("world-2"),
+				state.tick(false, false, HostingSessionState.leftLoadingFlow(true, false, false)));
 	}
 
 	@Test

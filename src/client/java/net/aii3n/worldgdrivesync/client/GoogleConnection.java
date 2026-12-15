@@ -4,27 +4,23 @@ import com.mojang.blaze3d.Blaze3D;
 import net.aii3n.worldgdrivesync.WorldGDriveSync;
 import net.aii3n.worldgdrivesync.google.GoogleAccount;
 import net.aii3n.worldgdrivesync.google.GoogleEndpoints;
+import net.aii3n.worldgdrivesync.google.GoogleSignInCoordinator;
 import net.aii3n.worldgdrivesync.google.OAuthClient;
 import net.aii3n.worldgdrivesync.google.SignIn;
-import net.minecraft.client.Minecraft;
 import net.fabricmc.loader.api.FabricLoader;
 import org.jspecify.annotations.Nullable;
 
-import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.CompletionException;
 
 /**
  * The game's one connection to the shared Google account, plus the sign-in in progress (if any),
  * so the sign-in keeps going when the player leaves the settings screen.
- * Only touched from the client thread.
  */
 public final class GoogleConnection {
 	private static @Nullable GoogleConnection instance;
 
 	private final GoogleAccount account;
-	private @Nullable SignIn signIn;
-	private @Nullable String lastError;
+	private final GoogleSignInCoordinator signIn = new GoogleSignInCoordinator();
 
 	private GoogleConnection(GoogleAccount account) {
 		this.account = account;
@@ -52,41 +48,28 @@ public final class GoogleConnection {
 	}
 
 	public @Nullable SignIn signInInProgress() {
-		return signIn;
+		return signIn.inProgress();
 	}
 
 	/** Why the last sign-in failed, until the next attempt. */
 	public @Nullable String lastError() {
-		return lastError;
+		return signIn.lastError();
 	}
 
 	/** Starts signing in through the system browser; returns at once. */
 	public SignIn startSignIn() {
-		if (signIn != null) return signIn;
-		lastError = null;
-		SignIn started = account.signIn(Blaze3D::openUri);
-		signIn = started;
-		started.result().whenCompleteAsync((email, error) -> {
-			if (signIn == started) signIn = null;
-			if (error != null) {
-				Throwable cause = error instanceof CompletionException && error.getCause() != null ? error.getCause() : error;
-				if (!(cause instanceof CancellationException)) {
-					lastError = cause.getMessage();
-					WorldGDriveSync.LOGGER.warn("Google sign-in failed", cause);
-				}
-			} else {
-				SharedWorlds.resetAccountStateIfInitialized();
-			}
-		}, Minecraft.getInstance());
-		return started;
+		return signIn.start(
+				() -> account.signIn(Blaze3D::openUri),
+				SharedWorlds::resetAccountStateIfInitialized,
+				cause -> WorldGDriveSync.LOGGER.warn("Google sign-in failed", cause));
 	}
 
 	public void cancelSignIn() {
-		if (signIn != null) signIn.cancel();
+		signIn.cancel();
 	}
 
 	public void disconnect() {
-		lastError = null;
+		signIn.clearError();
 		CompletableFuture<Void> revoke = account.disconnect();
 		SharedWorlds.resetAccountStateIfInitialized();
 		revoke.exceptionally(error -> {

@@ -4,25 +4,26 @@ import net.aii3n.worldgdrivesync.WorldGDriveSync;
 import net.aii3n.worldgdrivesync.client.GoogleConnection;
 import net.aii3n.worldgdrivesync.client.SharedWorlds;
 import net.aii3n.worldgdrivesync.google.SignIn;
+import net.aii3n.worldgdrivesync.session.FailureMessages;
 import net.aii3n.worldgdrivesync.settings.Settings;
 import net.aii3n.worldgdrivesync.settings.SettingsFile;
+import net.aii3n.worldgdrivesync.settings.SettingsOptions;
 import net.minecraft.ChatFormatting;
 import net.minecraft.client.gui.components.AbstractSliderButton;
 import net.minecraft.client.gui.components.Button;
 import net.minecraft.client.gui.components.CycleButton;
 import net.minecraft.client.gui.components.MultiLineTextWidget;
 import net.minecraft.client.gui.components.Tooltip;
+import net.minecraft.client.gui.components.toasts.SystemToast;
 import net.minecraft.client.gui.layouts.HeaderAndFooterLayout;
 import net.minecraft.client.gui.layouts.LinearLayout;
 import net.minecraft.client.gui.screens.Screen;
 import net.minecraft.network.chat.CommonComponents;
 import net.minecraft.network.chat.Component;
-import net.minecraft.util.Mth;
+import org.jspecify.annotations.Nullable;
 
 import java.io.IOException;
 import java.time.Duration;
-import java.util.List;
-import java.util.TreeSet;
 
 /**
  * Mod settings: connect the shared Google account through the system browser, see which account
@@ -31,13 +32,13 @@ import java.util.TreeSet;
  */
 public class SharedWorldsSettingsScreen extends Screen {
 	private static final Component TITLE = Component.translatable("world-gdrive-sync.settings.title");
-	private static final List<Long> PERIODIC_UPLOAD_MINUTES = List.of(0L, 5L, 10L, 15L, 30L, 60L, 120L);
-	private static final List<Long> STALE_TIMEOUT_MINUTES = List.of(2L, 3L, 5L, 10L, 15L, 30L, 60L);
+	private static final SystemToast.SystemToastId SETTINGS_SAVE_FAILED = new SystemToast.SystemToastId(10_000L);
 	private final Screen lastScreen;
 	private final HeaderAndFooterLayout layout = new HeaderAndFooterLayout(this);
 	private Object shownState;
 	/** The Backup count as set on the slider; kept across rebuilds and saved on close, not on every drag step. */
 	private int backupCount = SharedWorlds.get().settings().current().backupCount();
+	private @Nullable String saveError;
 
 	public SharedWorldsSettingsScreen(Screen lastScreen) {
 		super(TITLE);
@@ -87,6 +88,10 @@ public class SharedWorldsSettingsScreen extends Screen {
 		content.addChild(periodicUploadButton());
 		content.addChild(new BackupCountSlider());
 		content.addChild(staleTimeoutButton());
+		if (saveError != null) {
+			content.addChild(text(Component.translatable("world-gdrive-sync.settings.saveFailed", saveError)
+					.withStyle(ChatFormatting.RED)));
+		}
 
 		layout.addToFooter(Button.builder(CommonComponents.GUI_DONE, b -> onClose()).width(200).build());
 		layout.arrangeElements();
@@ -97,17 +102,14 @@ public class SharedWorldsSettingsScreen extends Screen {
 	private CycleButton<Long> periodicUploadButton() {
 		SettingsFile settings = SharedWorlds.get().settings();
 		long current = settings.current().periodicUploadInterval().toMinutes();
-		TreeSet<Long> choices = new TreeSet<>(PERIODIC_UPLOAD_MINUTES);
-		choices.add(current);
 		return CycleButton.<Long>builder(minutes -> minutes == 0 ? CommonComponents.OPTION_OFF
 						: Component.translatable("world-gdrive-sync.settings.periodicUpload.minutes", minutes), current)
-				.withValues(List.copyOf(choices))
+				.withValues(SettingsOptions.periodicUploadChoices(settings.current()))
 				.withTooltip(minutes -> Tooltip.create(Component.translatable("world-gdrive-sync.settings.periodicUpload.tooltip")))
 				.create(0, 0, 200, 20, Component.translatable("world-gdrive-sync.settings.periodicUpload"), (button, minutes) -> {
-					try {
-						settings.update(settings.current().withPeriodicUploadInterval(Duration.ofMinutes(minutes)));
-					} catch (IOException e) {
-						WorldGDriveSync.LOGGER.warn("Couldn't save settings", e);
+					boolean hadError = saveError != null;
+					if (!saveSettings(settings.current().withPeriodicUploadInterval(Duration.ofMinutes(minutes)), false) || hadError) {
+						rebuildWidgets();
 					}
 				});
 	}
@@ -116,18 +118,39 @@ public class SharedWorldsSettingsScreen extends Screen {
 	private CycleButton<Long> staleTimeoutButton() {
 		SettingsFile settings = SharedWorlds.get().settings();
 		long current = settings.current().staleTimeout().toMinutes();
-		TreeSet<Long> choices = new TreeSet<>(STALE_TIMEOUT_MINUTES);
-		choices.add(current);
 		return CycleButton.<Long>builder(minutes -> Component.translatable("world-gdrive-sync.settings.staleTimeout.minutes", minutes), current)
-				.withValues(List.copyOf(choices))
+				.withValues(SettingsOptions.staleTimeoutChoices(settings.current()))
 				.withTooltip(minutes -> Tooltip.create(Component.translatable("world-gdrive-sync.settings.staleTimeout.tooltip")))
 				.create(0, 0, 200, 20, Component.translatable("world-gdrive-sync.settings.staleTimeout"), (button, minutes) -> {
-					try {
-						settings.update(settings.current().withStaleTimeout(Duration.ofMinutes(minutes)));
-					} catch (IOException e) {
-						WorldGDriveSync.LOGGER.warn("Couldn't save settings", e);
+					boolean hadError = saveError != null;
+					if (!saveSettings(settings.current().withStaleTimeout(Duration.ofMinutes(minutes)), false) || hadError) {
+						rebuildWidgets();
 					}
 				});
+	}
+
+	private boolean saveSettings(Settings updated, boolean toastOnFailure) {
+		try {
+			SharedWorlds.get().settings().update(updated);
+			saveError = null;
+			return true;
+		} catch (IOException e) {
+			WorldGDriveSync.LOGGER.warn("Couldn't save settings", e);
+			saveError = FailureMessages.describe(e);
+			if (toastOnFailure && minecraft != null) {
+				SystemToast.addOrUpdate(minecraft.gui.toastManager(), SETTINGS_SAVE_FAILED,
+						TITLE, Component.translatable("world-gdrive-sync.settings.saveFailed", saveError));
+			}
+			return false;
+		}
+	}
+
+	private void persistBackupCountIfChanged() {
+		SettingsFile settings = SharedWorlds.get().settings();
+		if (backupCount == settings.current().backupCount()) return;
+		if (!saveSettings(settings.current().withBackupCount(backupCount), true)) {
+			backupCount = settings.current().backupCount();
+		}
 	}
 
 	private MultiLineTextWidget text(Component message) {
@@ -151,29 +174,24 @@ public class SharedWorldsSettingsScreen extends Screen {
 	}
 
 	@Override
+	public void removed() {
+		persistBackupCountIfChanged();
+	}
+
+	@Override
 	public void onClose() {
-		SettingsFile settings = SharedWorlds.get().settings();
-		if (backupCount != settings.current().backupCount()) {
-			try {
-				settings.update(settings.current().withBackupCount(backupCount));
-			} catch (IOException e) {
-				WorldGDriveSync.LOGGER.warn("Couldn't save settings", e);
-			}
-		}
 		minecraft.gui.setScreen(lastScreen);
 	}
 
 	/** Backups kept per Shared World, from {@link Settings#MIN_BACKUP_COUNT} to {@link Settings#MAX_BACKUP_COUNT}. */
 	private final class BackupCountSlider extends AbstractSliderButton {
-		private static final int RANGE = Settings.MAX_BACKUP_COUNT - Settings.MIN_BACKUP_COUNT;
-
 		BackupCountSlider() {
-			super(0, 0, 200, DEFAULT_HEIGHT, Component.empty(), (double) (backupCount - Settings.MIN_BACKUP_COUNT) / RANGE);
+			super(0, 0, 200, DEFAULT_HEIGHT, Component.empty(), SettingsOptions.sliderFromBackupCount(backupCount));
 			updateMessage();
 		}
 
 		private int count() {
-			return Settings.MIN_BACKUP_COUNT + Mth.floor(value * RANGE + 0.5);
+			return SettingsOptions.backupCountFromSlider(value);
 		}
 
 		@Override

@@ -4,7 +4,6 @@ import net.aii3n.worldgdrivesync.session.Backup;
 import net.aii3n.worldgdrivesync.session.RestoreResult;
 import net.aii3n.worldgdrivesync.session.SessionCoordinator;
 import net.aii3n.worldgdrivesync.session.SharedWorld;
-import net.minecraft.client.gui.screens.AlertScreen;
 import net.minecraft.client.gui.screens.Screen;
 import net.minecraft.network.chat.Component;
 
@@ -35,7 +34,8 @@ public class RestoreScreen extends CoordinatorProgressScreen<RestoreResult> {
 	protected void onSuccess(RestoreResult result) {
 		switch (result) {
 			case RestoreResult.Restored restored -> minecraft.gui.setScreen(sharedWorldsScreen);
-			case RestoreResult.Refused refused -> minecraft.gui.setScreen(new AlertScreen(() -> minecraft.gui.setScreen(backupsScreen),
+			case RestoreResult.Refused refused -> minecraft.gui.setScreen(AlertScreens.back(
+					() -> minecraft.gui.setScreen(backupsScreen),
 					Component.translatable("world-gdrive-sync.restore.refused.title"),
 					Component.translatable("world-gdrive-sync.restore.refused", world.name(), refused.heldBy().hostName())));
 		}

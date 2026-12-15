@@ -3,7 +3,6 @@ package net.aii3n.worldgdrivesync.client.screen;
 import net.aii3n.worldgdrivesync.session.RetryResult;
 import net.aii3n.worldgdrivesync.session.SessionCoordinator;
 import net.aii3n.worldgdrivesync.session.SharedWorld;
-import net.minecraft.client.gui.screens.AlertScreen;
 import net.minecraft.client.gui.screens.Screen;
 import net.minecraft.network.chat.Component;
 
@@ -31,7 +30,8 @@ public class RetryUploadScreen extends CoordinatorProgressScreen<RetryResult> {
 	protected void onSuccess(RetryResult result) {
 		switch (result) {
 			case RetryResult.Uploaded uploaded -> minecraft.gui.setScreen(lastScreen);
-			case RetryResult.KeptAsUnmergedBackup unmerged -> minecraft.gui.setScreen(new AlertScreen(() -> minecraft.gui.setScreen(lastScreen),
+			case RetryResult.KeptAsUnmergedBackup unmerged -> minecraft.gui.setScreen(AlertScreens.back(
+					() -> minecraft.gui.setScreen(lastScreen),
 					Component.translatable("world-gdrive-sync.play.unmerged.title"),
 					Component.translatable("world-gdrive-sync.retry.unmerged", world.name())));
 		}

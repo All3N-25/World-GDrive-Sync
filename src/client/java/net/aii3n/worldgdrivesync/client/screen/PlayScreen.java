@@ -1,10 +1,10 @@
 package net.aii3n.worldgdrivesync.client.screen;
 
 import net.aii3n.worldgdrivesync.client.HostingSession;
+import net.aii3n.worldgdrivesync.client.SharedWorlds;
 import net.aii3n.worldgdrivesync.session.PlayResult;
 import net.aii3n.worldgdrivesync.session.SessionCoordinator;
 import net.aii3n.worldgdrivesync.session.SharedWorld;
-import net.minecraft.client.gui.screens.AlertScreen;
 import net.minecraft.client.gui.screens.Screen;
 import net.minecraft.network.chat.Component;
 
@@ -41,14 +41,16 @@ public class PlayScreen extends CoordinatorProgressScreen<PlayResult> {
 
 	@Override
 	protected void onSuccess(PlayResult result) {
+		SharedWorlds.get().rememberWorldName(world.id(), world.name());
 		switch (result) {
 			case PlayResult.Ready ready when ready.unmergedBackup().isPresent() ->
-					// Tell the player their crashed session went to Backups before the newer world opens.
-					minecraft.gui.setScreen(new AlertScreen(() -> HostingSession.open(minecraft, world.id(), ready.localCopy(), lastScreen),
+					minecraft.gui.setScreen(AlertScreens.mandatoryContinue(
+							() -> HostingSession.open(minecraft, world.id(), ready.localCopy(), lastScreen),
 							Component.translatable("world-gdrive-sync.play.unmerged.title"),
 							Component.translatable("world-gdrive-sync.play.unmerged", world.name())));
 			case PlayResult.Ready ready -> HostingSession.open(minecraft, world.id(), ready.localCopy(), lastScreen);
-			case PlayResult.Refused refused -> minecraft.gui.setScreen(new AlertScreen(() -> minecraft.gui.setScreen(lastScreen),
+			case PlayResult.Refused refused -> minecraft.gui.setScreen(AlertScreens.back(
+					() -> minecraft.gui.setScreen(lastScreen),
 					Component.translatable("world-gdrive-sync.play.refused.title"),
 					Component.translatable("world-gdrive-sync.play.refused", world.name(), refused.heldBy().hostName())));
 			case PlayResult.Stale stale -> minecraft.gui.setScreen(new TakeOverScreen(lastScreen, world, stale.heldBy()));

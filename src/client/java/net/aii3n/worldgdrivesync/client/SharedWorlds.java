@@ -1,5 +1,6 @@
 package net.aii3n.worldgdrivesync.client;
 
+import net.aii3n.worldgdrivesync.LevelDatName;
 import net.aii3n.worldgdrivesync.WorldGDriveSync;
 import net.aii3n.worldgdrivesync.drive.DriveCloudStore;
 import net.aii3n.worldgdrivesync.settings.SettingsFile;
@@ -9,6 +10,7 @@ import net.aii3n.worldgdrivesync.session.LaunchRetry;
 import net.aii3n.worldgdrivesync.session.Player;
 import net.aii3n.worldgdrivesync.session.SessionClock;
 import net.aii3n.worldgdrivesync.session.SessionCoordinator;
+import net.aii3n.worldgdrivesync.session.SharedWorld;
 import net.aii3n.worldgdrivesync.session.SharedWorldListing;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.User;
@@ -17,7 +19,7 @@ import org.jspecify.annotations.Nullable;
 
 import java.nio.file.Path;
 import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.CompletionException;
+import java.util.concurrent.ConcurrentHashMap;
 
 /**
  * The game's session coordinator, wired to Google Drive, the system clock and
@@ -35,6 +37,7 @@ public final class SharedWorlds {
 	private final SettingsFile settings;
 	private final CoordinatorRunner runner;
 	private final LaunchRetry launchRetry = new LaunchRetry();
+	private final ConcurrentHashMap<String, String> worldNames = new ConcurrentHashMap<>();
 
 	private SharedWorlds(Path localCopies, SettingsFile settings) {
 		this.localCopies = localCopies;
@@ -66,6 +69,7 @@ public final class SharedWorlds {
 	}
 
 	private void resetAccountState() {
+		worldNames.clear();
 		DriveCloudStore store = cloudStore;
 		if (store != null) store.resetRootFolder();
 		SessionCoordinator existing = coordinatorInstance;
@@ -111,19 +115,27 @@ public final class SharedWorlds {
 	 * {@link #run} tasks such as uploads.
 	 */
 	public CompletableFuture<SharedWorldListing> sharedWorldListing() {
-		return runner.sharedWorldListing();
+		return runner.sharedWorldListing().whenComplete((listing, error) -> {
+			if (listing != null) {
+				for (SharedWorld world : listing.worlds()) worldNames.put(world.id(), world.name());
+			}
+		});
+	}
+
+	/** Remembers {@code worldName} for notifications (e.g. Lock-lost toasts) without reading Drive. */
+	public void rememberWorldName(String worldId, String worldName) {
+		if (!worldName.isBlank()) worldNames.put(worldId, worldName);
+	}
+
+	/** Best-known player-facing name for {@code worldId}, falling back cleanly to {@code level.dat} or id. */
+	public String worldDisplayName(String worldId) {
+		String cached = worldNames.get(worldId);
+		if (cached != null) return cached;
+		return LevelDatName.read(localCopies.resolve(worldId)).orElse(worldId);
 	}
 
 	/** How far the launch retry of Pending Uploads has got; safe to read on the render thread. */
 	public LaunchRetry launchRetry() {
 		return launchRetry;
-	}
-
-	/** The message to show the player for a failed {@link #run} future. */
-	public static String describe(Throwable error) {
-		Throwable cause = error;
-		while (cause instanceof CompletionException && cause.getCause() != null) cause = cause.getCause();
-		String message = cause.getMessage();
-		return message == null || message.isBlank() ? cause.getClass().getSimpleName() : message;
 	}
 }

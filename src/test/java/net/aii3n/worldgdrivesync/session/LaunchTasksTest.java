@@ -10,11 +10,13 @@ import java.nio.file.Path;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class LaunchTasksTest {
 	@TempDir
@@ -114,6 +116,32 @@ class LaunchTasksTest {
 		assertEquals(List.of(), cloud.lockHolders(otherId), "persisted Lock release must flush on launch");
 		assertFalse(Files.exists(sharedsaves.resolve(".wgds-locks-to-release")));
 		assertEquals(List.of(), afterRestart.pendingUploads());
+	}
+
+	@Test
+	void pendingUploadWorldIsBlockedImmediatelyAfterQueueBeforeRetryRunStarts() throws Exception {
+		LaunchRetry retry = new LaunchRetry();
+		java.util.concurrent.CountDownLatch cleanupStarted = new java.util.concurrent.CountDownLatch(1);
+		java.util.concurrent.CountDownLatch allowCleanup = new java.util.concurrent.CountDownLatch(1);
+		CoordinatorRunner gatedRunner = new CoordinatorRunner(() -> {
+			cleanupStarted.countDown();
+			try {
+				allowCleanup.await(5, TimeUnit.SECONDS);
+			} catch (InterruptedException ignored) {
+				Thread.currentThread().interrupt();
+			}
+			return coordinator;
+		});
+
+		CompletableFuture<Void> queued = LaunchTasks.queue(gatedRunner, true, retry, report);
+		assertTrue(cleanupStarted.await(5, TimeUnit.SECONDS));
+
+		assertTrue(retry.blocksPlay(worldId, 0L),
+				"must block manual Retry Upload before LaunchRetry.run() populates states");
+
+		allowCleanup.countDown();
+		queued.get(5, TimeUnit.SECONDS);
+		assertFalse(retry.blocksPlay(worldId, retry.endedCount()));
 	}
 
 	private void queue(boolean accountConnected) throws Exception {
