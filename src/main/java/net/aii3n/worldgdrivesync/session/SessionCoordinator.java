@@ -98,13 +98,7 @@ public final class SessionCoordinator {
 	 * the Local Copy records.
 	 */
 	public List<SharedWorld> listSharedWorlds() throws IOException {
-		List<SharedWorld> result = new ArrayList<>();
-		for (CloudWorld world : cloud.listWorlds()) {
-			Optional<WorldMetadata> metadata = cloud.readMetadata(world.id());
-			if (metadata.isEmpty()) continue;
-			result.add(sharedWorld(world, metadata.get(), status(world.id()), hasPendingUpload(world.id())));
-		}
-		return result;
+		return toSharedWorlds(cloud.listWorldStates(), null);
 	}
 
 	/**
@@ -113,18 +107,29 @@ public final class SessionCoordinator {
 	 * without the warning. Changes nothing, as {@link #listSharedWorlds}.
 	 */
 	public SharedWorldListing sharedWorldListing() throws IOException {
-		List<SharedWorld> worlds = listSharedWorlds();
-		return new SharedWorldListing(worlds, nearlyFullWarning(worlds));
+		long[] largest = {0L};
+		List<SharedWorld> worlds = toSharedWorlds(cloud.listWorldStates(), largest);
+		return new SharedWorldListing(worlds, nearlyFullWarning(worlds, largest[0]));
 	}
 
-	private Optional<StorageWarning> nearlyFullWarning(List<SharedWorld> worlds) {
+	private List<SharedWorld> toSharedWorlds(List<CloudStore.CloudWorldState> states, long[] largest) {
+		List<SharedWorld> worlds = new ArrayList<>();
+		for (CloudStore.CloudWorldState state : states) {
+			if (state.metadata().isEmpty()) continue;
+			CloudWorld world = state.world();
+			WorldStatus status = statusOf(state.locks().stream().findFirst());
+			worlds.add(sharedWorld(world, state.metadata().get(), status, hasPendingUpload(world.id())));
+			if (largest != null) largest[0] = Math.max(largest[0], state.currentSaveBytes());
+		}
+		return worlds;
+	}
+
+	private Optional<StorageWarning> nearlyFullWarning(List<SharedWorld> worlds, long largest) {
+		if (worlds.isEmpty()) return Optional.empty();
 		try {
 			StorageQuota quota = cloud.storageQuota();
-			if (quota.limit().isEmpty()) return Optional.empty(); // no need to ask for any sizes
-			StorageQuota reconciled = reconcileQuota(quota);
-			long largest = 0;
-			for (SharedWorld world : worlds) largest = Math.max(largest, cloud.currentSaveSize(world.id()));
-			return reconciled.warningIfNearlyFull(largest);
+			if (quota.limit().isEmpty()) return Optional.empty();
+			return reconcileQuota(quota).warningIfNearlyFull(largest);
 		} catch (IOException | RuntimeException e) {
 			LOGGER.log(System.Logger.Level.WARNING, "Couldn't check whether the account is nearly full", e);
 			return Optional.empty();
@@ -441,7 +446,7 @@ public final class SessionCoordinator {
 		if (held.isPresent() && !held.get().heldBy(me)) {
 			if (!isStale(held.get())) return new PlayResult.Refused(held.get());
 			Optional<Lock> reread = locks.current(worldId);
-			// A moved Heartbeat, or another Lock now counting: not the one found Stale.
+			// Re-read in case the stale Host's Heartbeat resumed just before deletion.
 			if (reread.isPresent() && !reread.equals(held)) return new PlayResult.Refused(reread.get());
 			if (reread.isPresent()) locks.deleteLock(worldId, reread.get().hostId());
 		}
@@ -1072,11 +1077,11 @@ public final class SessionCoordinator {
 		return deletedBytes;
 	}
 
-	private WorldStatus status(String worldId) throws IOException {
-		return locks.current(worldId)
-				.<WorldStatus>map(lock -> isStale(lock)
-						? new WorldStatus.Stale(lock.hostName(), lock.lastHeartbeat())
-						: new WorldStatus.Hosted(lock.hostName(), lock.startedAt()))
+	private WorldStatus statusOf(Optional<Lock> lock) {
+		return lock
+				.<WorldStatus>map(held -> isStale(held)
+						? new WorldStatus.Stale(held.hostName(), held.lastHeartbeat())
+						: new WorldStatus.Hosted(held.hostName(), held.startedAt()))
 				.orElse(WorldStatus.FREE);
 	}
 

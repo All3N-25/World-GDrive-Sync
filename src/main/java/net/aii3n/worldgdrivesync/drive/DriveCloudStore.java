@@ -25,9 +25,13 @@ import java.nio.file.Path;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.OptionalLong;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.LongConsumer;
 
 /**
@@ -62,8 +66,23 @@ public final class DriveCloudStore implements CloudStore {
 	private final DriveHttp drive;
 	private final String api;
 	private volatile CachedRoot cachedRoot;
+	private final ConcurrentHashMap<WorldKey, CachedCurrent> cachedCurrent = new ConcurrentHashMap<>();
+	private final ConcurrentHashMap<LockKey, CachedLock> cachedLocks = new ConcurrentHashMap<>();
+	private final Set<WorldKey> cleanIncomingChecked = ConcurrentHashMap.newKeySet();
 
 	private record CachedRoot(long generation, String id) {
+	}
+
+	private record WorldKey(long generation, String worldId) {
+	}
+
+	private record CachedCurrent(WorldMetadata metadata, String fileId, long knownSize) {
+	}
+
+	private record LockKey(long generation, String worldId, String hostId, Instant startedAt) {
+	}
+
+	private record CachedLock(String fileId, String storedStartedAt) {
 	}
 
 	public DriveCloudStore(GoogleAccount account) {
@@ -101,9 +120,14 @@ public final class DriveCloudStore implements CloudStore {
 		return raw == null ? OptionalLong.empty() : OptionalLong.of(Long.parseLong(raw));
 	}
 
-	private static long parseSize(JsonObject file) {
+	private static long parseKnownSize(JsonObject file, String worldId) throws IOException {
 		String raw = string(file, "size");
-		return raw == null ? 0L : Long.parseLong(raw);
+		if (raw == null) return -1L;
+		try {
+			return Long.parseLong(raw);
+		} catch (RuntimeException e) {
+			throw new IOException("Unreadable size for file in world " + worldId, e);
+		}
 	}
 
 	@Override
@@ -113,6 +137,38 @@ public final class DriveCloudStore implements CloudStore {
 			worlds.add(new CloudWorld(string(file, "id"), string(file, "name")));
 		}
 		return worlds;
+	}
+
+	@Override
+	public List<CloudWorldState> listWorldStates() throws IOException {
+		long generation = drive.accountGeneration();
+		List<JsonObject> worldFiles = search(tagged("world"));
+		if (worldFiles.isEmpty()) return List.of();
+		Map<String, JsonObject> currentByWorld = new HashMap<>();
+		for (JsonObject file : search(tagged("current"))) {
+			for (String parentId : parentsOf(file)) {
+				currentByWorld.merge(parentId, file, (a, b) -> revisionNumber(a) >= revisionNumber(b) ? a : b);
+			}
+		}
+		Map<String, List<JsonObject>> locksByWorld = new HashMap<>();
+		for (JsonObject file : search(tagged("lock"))) {
+			for (String parentId : parentsOf(file)) {
+				locksByWorld.computeIfAbsent(parentId, ignored -> new ArrayList<>()).add(file);
+			}
+		}
+		List<CloudWorldState> states = new ArrayList<>(worldFiles.size());
+		for (JsonObject wf : worldFiles) {
+			String worldId = string(wf, "id");
+			CloudWorld world = new CloudWorld(worldId, string(wf, "name"));
+			JsonObject current = currentByWorld.get(worldId);
+			Optional<CachedCurrent> resolved = current == null ? Optional.empty() : resolveCurrentSave(generation, worldId, current);
+			Optional<WorldMetadata> metadata = resolved.map(CachedCurrent::metadata);
+			long bytes = resolved.map(c -> Math.max(0L, c.knownSize())).orElse(0L);
+			List<JsonObject> lockFiles = metadata.isEmpty() ? List.of() : locksByWorld.getOrDefault(worldId, List.of());
+			List<Lock> locks = lockFiles.isEmpty() ? List.of() : readLockFiles(generation, worldId, lockFiles);
+			states.add(new CloudWorldState(world, metadata, bytes, locks));
+		}
+		return states;
 	}
 
 	@Override
@@ -127,15 +183,21 @@ public final class DriveCloudStore implements CloudStore {
 		return new CloudWorld(string(folder, "id"), string(folder, "name"));
 	}
 
-	/** Drops any cached Drive root folder id so the next call resolves it for the active account. */
+	/** Drops cached Drive ids and handles so the next call resolves them fresh for the active account. */
 	public void resetRootFolder() {
 		cachedRoot = null;
+		cachedCurrent.clear();
+		cachedLocks.clear();
+		cleanIncomingChecked.clear();
 	}
 
 	/** Drive deletes a folder's contents with it. */
 	@Override
 	public void deleteWorld(String worldId) throws IOException {
 		drive.delete(worldId);
+		cachedCurrent.keySet().removeIf(k -> k.worldId().equals(worldId));
+		cachedLocks.keySet().removeIf(k -> k.worldId().equals(worldId));
+		cleanIncomingChecked.removeIf(k -> k.worldId().equals(worldId));
 	}
 
 	/**
@@ -146,10 +208,25 @@ public final class DriveCloudStore implements CloudStore {
 	 */
 	@Override
 	public Optional<WorldMetadata> readMetadata(String worldId) throws IOException {
+		long generation = drive.accountGeneration();
 		Optional<JsonObject> current = currentSave(worldId);
-		if (current.isEmpty()) return Optional.empty();
-		Optional<WorldMetadata> tagged = revisionOf(current.get());
-		return tagged.isPresent() ? tagged : legacyMetadata(worldId);
+		if (current.isEmpty()) {
+			cachedCurrent.remove(new WorldKey(generation, worldId));
+			return Optional.empty();
+		}
+		return resolveCurrentSave(generation, worldId, current.get()).map(CachedCurrent::metadata);
+	}
+
+	private Optional<CachedCurrent> resolveCurrentSave(long generation, String worldId, JsonObject file) throws IOException {
+		Optional<WorldMetadata> tagged = revisionOf(file);
+		Optional<WorldMetadata> metadata = tagged.isPresent() ? tagged : legacyMetadata(worldId);
+		if (metadata.isEmpty()) {
+			cachedCurrent.remove(new WorldKey(generation, worldId));
+			return Optional.empty();
+		}
+		CachedCurrent entry = new CachedCurrent(metadata.get(), string(file, "id"), parseKnownSize(file, worldId));
+		cachedCurrent.put(new WorldKey(generation, worldId), entry);
+		return Optional.of(entry);
 	}
 
 	private Optional<WorldMetadata> legacyMetadata(String worldId) throws IOException {
@@ -191,11 +268,9 @@ public final class DriveCloudStore implements CloudStore {
 	public long currentSaveSize(String worldId) throws IOException {
 		Optional<JsonObject> current = currentSave(worldId);
 		if (current.isEmpty()) return 0;
-		try {
-			return Long.parseLong(string(current.get(), "size"));
-		} catch (RuntimeException e) {
-			throw new IOException("Drive didn't say how large the Current Save of world " + worldId + " is", e);
-		}
+		long size = parseKnownSize(current.get(), worldId);
+		if (size < 0L) throw new IOException("Drive didn't say how large the Current Save of world " + worldId + " is");
+		return size;
 	}
 
 	@Override
@@ -205,6 +280,7 @@ public final class DriveCloudStore implements CloudStore {
 		file.add("parents", single(worldId));
 		file.add("appProperties", currentProperties(metadata));
 		drive.uploadNewFile(file, zip, bytesSent);
+		cachedCurrent.remove(new WorldKey(drive.accountGeneration(), worldId));
 	}
 
 	/**
@@ -217,7 +293,7 @@ public final class DriveCloudStore implements CloudStore {
 	public long deleteLeftoverIncoming(String worldId) throws IOException {
 		long deletedBytes = 0L;
 		for (JsonObject leftover : search("'" + worldId + "' in parents and " + tagged("incoming"))) {
-			long size = parseSize(leftover);
+			long size = Math.max(0L, parseKnownSize(leftover, worldId));
 			try {
 				drive.delete(string(leftover, "id"));
 				deletedBytes += size;
@@ -225,14 +301,26 @@ public final class DriveCloudStore implements CloudStore {
 				deletedBytes += size;
 			}
 		}
+		cleanIncomingChecked.add(new WorldKey(drive.accountGeneration(), worldId));
 		return deletedBytes;
 	}
 
 	@Override
 	public ReplaceResult replaceCurrentSave(String worldId, Path zip, WorldMetadata next, BackupLabel previous,
 			BackupLabel unmergedFallback, LongConsumer bytesSent) throws IOException {
-		JsonObject old = currentSave(worldId).orElseThrow(() -> new IOException("World " + worldId + " has no Current Save to replace"));
-		deleteLeftoverIncoming(worldId);
+		WorldKey key = new WorldKey(drive.accountGeneration(), worldId);
+		CachedCurrent cached = cachedCurrent.remove(key);
+		String oldId;
+		long oldSize;
+		if (cached != null && cached.metadata().revision() == next.revision() - 1) {
+			oldId = cached.fileId();
+			oldSize = Math.max(0L, cached.knownSize());
+		} else {
+			JsonObject old = currentSave(worldId).orElseThrow(() -> new IOException("World " + worldId + " has no Current Save to replace"));
+			oldId = string(old, "id");
+			oldSize = Math.max(0L, parseKnownSize(old, worldId));
+		}
+		if (!cleanIncomingChecked.remove(key)) deleteLeftoverIncoming(worldId);
 
 		JsonObject incoming = new JsonObject();
 		incoming.addProperty("name", "incoming.zip");
@@ -248,8 +336,8 @@ public final class DriveCloudStore implements CloudStore {
 		}
 
 		drive.patchJson(api + "/files/" + newId + "?fields=id", currentFile(next));
-		moveOldCurrentSavesToBackups(worldId, newId, next.revision(), string(old, "id"), previous);
-		return new ReplaceResult.Replaced(new Backup(string(old, "id"), previous, parseSize(old)));
+		moveOldCurrentSavesToBackups(worldId, newId, next.revision(), oldId, previous);
+		return new ReplaceResult.Replaced(new Backup(oldId, previous, oldSize));
 	}
 
 	/**
@@ -276,7 +364,8 @@ public final class DriveCloudStore implements CloudStore {
 			String backupsId = string(folder, "id");
 			for (JsonObject file : search("'" + backupsId + "' in parents and " + tagged("backup"))) {
 				try {
-					backups.add(new Backup(string(file, "id"), backupLabel(file.getAsJsonObject("appProperties")), parseSize(file)));
+					backups.add(new Backup(string(file, "id"), backupLabel(file.getAsJsonObject("appProperties")),
+							Math.max(0L, parseKnownSize(file, worldId))));
 				} catch (RuntimeException e) {
 					throw new IOException("Unreadable Backup in world " + worldId, e);
 				}
@@ -322,7 +411,8 @@ public final class DriveCloudStore implements CloudStore {
 			if (!promoted) throw patchFailure;
 		}
 		moveOldCurrentSavesToBackups(worldId, backupId, next.revision(), string(old, "id"), previous);
-		return new Backup(string(old, "id"), previous, parseSize(old));
+		cachedCurrent.remove(new WorldKey(drive.accountGeneration(), worldId));
+		return new Backup(string(old, "id"), previous, Math.max(0L, parseKnownSize(old, worldId)));
 	}
 
 	private static List<String> parentsOf(JsonObject file) {
@@ -468,9 +558,19 @@ public final class DriveCloudStore implements CloudStore {
 
 	@Override
 	public void downloadCurrentSave(String worldId, Path zip, BytesProgress progress) throws IOException {
-		String fileId = currentSave(worldId).map(file -> string(file, "id"))
+		WorldKey key = new WorldKey(drive.accountGeneration(), worldId);
+		CachedCurrent cached = cachedCurrent.remove(key);
+		if (cached != null) {
+			try {
+				drive.downloadLargeFile(cached.fileId(), cached.knownSize(), zip, progress);
+				return;
+			} catch (FileNotFoundException stale) {
+				// Fallback to live search if the cached Current Save was replaced concurrently.
+			}
+		}
+		JsonObject file = currentSave(worldId)
 				.orElseThrow(() -> new IOException("World " + worldId + " has no Current Save"));
-		drive.downloadLargeFile(fileId, zip, progress);
+		drive.downloadLargeFile(string(file, "id"), parseKnownSize(file, worldId), zip, progress);
 	}
 
 	@Override
@@ -480,20 +580,29 @@ public final class DriveCloudStore implements CloudStore {
 
 	@Override
 	public List<Lock> readLocks(String worldId) throws IOException {
+		return readLockFiles(drive.accountGeneration(), worldId, search("'" + worldId + "' in parents and " + tagged("lock")));
+	}
+
+	private List<Lock> readLockFiles(long generation, String worldId, List<JsonObject> files) throws IOException {
 		List<Lock> locks = new ArrayList<>();
-		List<JsonObject> files = new ArrayList<>(search("'" + worldId + "' in parents and " + tagged("lock")));
 		files.sort(OLDEST_FIRST);
 		for (JsonObject file : files) {
+			String fileId = string(file, "id");
 			String body;
 			try {
-				body = new String(drive.download(string(file, "id")), StandardCharsets.UTF_8);
+				body = new String(drive.download(fileId), StandardCharsets.UTF_8);
 			} catch (FileNotFoundException e) {
-				continue; // Deleted since the search: a player who lost a simultaneous Play, or a released Lock.
+				continue;
 			}
 			try {
 				JsonObject json = JsonParser.parseString(body).getAsJsonObject();
-				locks.add(new Lock(json.get("hostId").getAsString(), json.get("hostName").getAsString(),
-						Instant.parse(json.get("startedAt").getAsString()), Instant.parse(json.get("lastHeartbeat").getAsString())));
+				Lock lock = new Lock(json.get("hostId").getAsString(), json.get("hostName").getAsString(),
+						Instant.parse(json.get("startedAt").getAsString()), Instant.parse(json.get("lastHeartbeat").getAsString()));
+				JsonObject props = file.getAsJsonObject("appProperties");
+				String storedStartedAt = props != null ? string(props, "s") : null;
+				cachedLocks.putIfAbsent(new LockKey(generation, worldId, lock.hostId(), lock.startedAt()),
+						new CachedLock(fileId, storedStartedAt));
+				locks.add(lock);
 			} catch (RuntimeException e) {
 				throw new IOException("Unreadable Lock in world " + worldId, e);
 			}
@@ -503,37 +612,61 @@ public final class DriveCloudStore implements CloudStore {
 
 	@Override
 	public void writeLock(String worldId, Lock lock) throws IOException {
+		long generation = drive.accountGeneration();
+		evictCachedLocks(worldId, lock.hostId());
 		Optional<String> existing = lockFile(worldId, lock.hostId());
+		String fileId;
 		if (existing.isPresent()) {
-			updateLockFile(existing.get(), lock);
+			fileId = existing.get();
+			updateLockFile(fileId, lock);
 			JsonObject propsPatch = new JsonObject();
 			JsonObject props = new JsonObject();
 			props.addProperty("s", lock.startedAt().toString());
 			propsPatch.add("appProperties", props);
-			drive.patchJson(api + "/files/" + existing.get() + "?fields=id", propsPatch);
+			drive.patchJson(api + "/files/" + fileId + "?fields=id", propsPatch);
 		} else {
 			JsonObject properties = tag("lock");
 			properties.addProperty("h", lock.hostId());
 			properties.addProperty("s", lock.startedAt().toString());
-			createSmallFile("lock-" + lock.hostId() + ".json", worldId, properties, "application/json", lockJson(lock));
+			fileId = createSmallFile("lock-" + lock.hostId() + ".json", worldId, properties, "application/json", lockJson(lock));
 		}
+		cachedLocks.put(new LockKey(generation, worldId, lock.hostId(), lock.startedAt()),
+				new CachedLock(fileId, lock.startedAt().toString()));
 	}
 
 	/** Rewrites the Lock file's content by its file id, so a file deleted meanwhile is never re-created. */
 	@Override
 	public boolean refreshLock(String worldId, Lock lock) throws IOException {
+		long generation = drive.accountGeneration();
+		LockKey key = new LockKey(generation, worldId, lock.hostId(), lock.startedAt());
+		CachedLock cached = cachedLocks.get(key);
+		if (cached != null) {
+			if (cached.storedStartedAt() != null && !cached.storedStartedAt().equals(lock.startedAt().toString())) {
+				cachedLocks.remove(key, cached);
+				return false;
+			}
+			try {
+				updateLockFile(cached.fileId(), lock);
+				return true;
+			} catch (FileNotFoundException e) {
+				cachedLocks.remove(key, cached);
+				return false;
+			}
+		}
 		Optional<JsonObject> existing = lockFiles(worldId, lock.hostId()).stream().min(OLDEST_FIRST);
 		if (existing.isEmpty()) return false;
+		String fileId = string(existing.get(), "id");
 		JsonObject props = existing.get().getAsJsonObject("appProperties");
 		String storedStartedAt = props != null ? string(props, "s") : null;
 		if (storedStartedAt != null && !storedStartedAt.equals(lock.startedAt().toString())) {
 			return false;
 		}
 		try {
-			updateLockFile(string(existing.get(), "id"), lock);
+			updateLockFile(fileId, lock);
+			cachedLocks.put(key, new CachedLock(fileId, storedStartedAt));
 			return true;
 		} catch (FileNotFoundException e) {
-			return false; // Deleted since the search: a friend Took Over.
+			return false;
 		}
 	}
 
@@ -550,9 +683,15 @@ public final class DriveCloudStore implements CloudStore {
 		return json.toString().getBytes(StandardCharsets.UTF_8);
 	}
 
+	@Override
+	public void deleteAllLocks(String worldId, String hostId) throws IOException {
+		deleteLock(worldId, hostId);
+	}
+
 	/** Deletes every Lock file of {@code hostId} the search finds. */
 	@Override
 	public boolean deleteLock(String worldId, String hostId) throws IOException {
+		evictCachedLocks(worldId, hostId);
 		boolean deleted = false;
 		for (JsonObject file : lockFiles(worldId, hostId)) {
 			try {
@@ -563,6 +702,10 @@ public final class DriveCloudStore implements CloudStore {
 			}
 		}
 		return deleted;
+	}
+
+	private void evictCachedLocks(String worldId, String hostId) {
+		cachedLocks.keySet().removeIf(k -> k.worldId().equals(worldId) && k.hostId().equals(hostId));
 	}
 
 	/** The oldest of {@code hostId}'s Lock files, the one {@link #readLocks} lists first. */
@@ -609,7 +752,7 @@ public final class DriveCloudStore implements CloudStore {
 		String pageToken = null;
 		do {
 			String url = api + "/files?spaces=drive&pageSize=1000&orderBy=createdTime"
-					+ "&fields=" + enc("nextPageToken,files(id,name,createdTime,appProperties,size)")
+					+ "&fields=" + enc("nextPageToken,files(id,name,createdTime,parents,appProperties,size)")
 					+ "&q=" + enc(query)
 					+ (pageToken == null ? "" : "&pageToken=" + enc(pageToken));
 			JsonObject page = drive.getJson(url);
@@ -629,12 +772,12 @@ public final class DriveCloudStore implements CloudStore {
 		return drive.createOnce(metadata);
 	}
 
-	private void createSmallFile(String name, String parentId, JsonObject appProperties, String contentType, byte[] content) throws IOException {
+	private String createSmallFile(String name, String parentId, JsonObject appProperties, String contentType, byte[] content) throws IOException {
 		JsonObject metadata = new JsonObject();
 		metadata.addProperty("name", name);
 		metadata.add("parents", single(parentId));
 		metadata.add("appProperties", appProperties);
-		drive.createSmallFile(metadata, contentType, content);
+		return string(drive.createSmallFile(metadata, contentType, content), "id");
 	}
 
 	private static JsonObject tag(String type) {

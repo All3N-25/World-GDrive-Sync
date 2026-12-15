@@ -11,9 +11,19 @@ import net.aii3n.worldgdrivesync.google.GoogleEndpoints;
 import net.aii3n.worldgdrivesync.google.OAuthClient;
 import net.aii3n.worldgdrivesync.session.Backup;
 import net.aii3n.worldgdrivesync.session.BackupLabel;
+import net.aii3n.worldgdrivesync.session.CloudStore;
 import net.aii3n.worldgdrivesync.session.CrashedSession;
+import net.aii3n.worldgdrivesync.session.Lock;
+import net.aii3n.worldgdrivesync.session.PlayResult;
+import net.aii3n.worldgdrivesync.session.Player;
+import net.aii3n.worldgdrivesync.session.ProgressListener;
 import net.aii3n.worldgdrivesync.session.ReplaceResult;
+import net.aii3n.worldgdrivesync.session.SessionClock;
+import net.aii3n.worldgdrivesync.session.SessionCoordinator;
+import net.aii3n.worldgdrivesync.session.SharedWorld;
+import net.aii3n.worldgdrivesync.session.SharedWorldListing;
 import net.aii3n.worldgdrivesync.session.WorldMetadata;
+import net.aii3n.worldgdrivesync.session.WorldStatus;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -33,6 +43,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -58,15 +69,36 @@ class DriveCloudStoreTest {
 		final AtomicBoolean failGetAfterPatchFailure = new AtomicBoolean();
 		final AtomicBoolean failNextFileGetWithForbidden = new AtomicBoolean();
 		final List<String> patchQueries = new ArrayList<>();
+		final List<String> filesListQueries = new ArrayList<>();
+		final AtomicInteger filesListCalls = new AtomicInteger();
+		final AtomicInteger filesMetaGetCalls = new AtomicInteger();
+		final AtomicInteger fileMediaDownloadCalls = new AtomicInteger();
+		final AtomicInteger aboutCalls = new AtomicInteger();
+		final AtomicInteger mediaPatchCalls = new AtomicInteger();
 		Runnable beforeNextIncomingUploadCommit = () -> {};
+		final java.util.Set<String> omitSizeInList = java.util.concurrent.ConcurrentHashMap.newKeySet();
+		int maxPageSize = Integer.MAX_VALUE;
 		private int nextId = 1;
 
 		LoopbackDriveV3() throws IOException {
 			server = HttpServer.create(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0), 0);
 			server.createContext("/token", ex -> respond(ex, 200, "{\"access_token\":\"tok\",\"expires_in\":3599}"));
+			server.createContext("/drive/about", ex -> {
+				aboutCalls.incrementAndGet();
+				respond(ex, 200, "{\"storageQuota\":{\"limit\":\"16106127360\",\"usage\":\"1048576\",\"usageInDrive\":\"1048576\"}}");
+			});
 			server.createContext("/drive/files", this::handleFiles);
 			server.createContext("/upload/drive/files", this::handleUpload);
 			server.start();
+		}
+
+		void resetCounters() {
+			filesListQueries.clear();
+			filesListCalls.set(0);
+			filesMetaGetCalls.set(0);
+			fileMediaDownloadCalls.set(0);
+			aboutCalls.set(0);
+			mediaPatchCalls.set(0);
 		}
 
 		private void handleUpload(HttpExchange ex) throws IOException {
@@ -91,6 +123,7 @@ class DriveCloudStoreTest {
 				return;
 			}
 			if ("media".equals(uploadType) && "PATCH".equals(ex.getRequestMethod())) {
+				mediaPatchCalls.incrementAndGet();
 				String fileId = path.substring("/upload/drive/files/".length());
 				byte[] payload = ex.getRequestBody().readAllBytes();
 				if (!files.containsKey(fileId)) {
@@ -127,14 +160,30 @@ class DriveCloudStoreTest {
 			String method = ex.getRequestMethod();
 
 			if (method.equals("GET") && rest.isEmpty()) {
+				filesListCalls.incrementAndGet();
 				String q = queryParam(rawQuery, "q");
-				JsonArray arr = new JsonArray();
-				files.values().stream()
+				if (q != null) filesListQueries.add(q);
+				String pageToken = queryParam(rawQuery, "pageToken");
+				int offset = pageToken == null ? 0 : Integer.parseInt(pageToken);
+				List<JsonObject> matched = files.values().stream()
 						.filter(f -> matches(f, q))
 						.sorted(Comparator.comparing(f -> f.get("createdTime").getAsString()))
-						.forEach(arr::add);
+						.toList();
+				int end = (int) Math.min(matched.size(), (long) offset + maxPageSize);
+				JsonArray arr = new JsonArray();
+				for (int i = offset; i < end; i++) {
+					JsonObject item = matched.get(i);
+					if (omitSizeInList.contains(item.get("id").getAsString())) {
+						JsonObject copy = item.deepCopy();
+						copy.remove("size");
+						arr.add(copy);
+					} else {
+						arr.add(item);
+					}
+				}
 				JsonObject out = new JsonObject();
 				out.add("files", arr);
+				if (end < matched.size()) out.addProperty("nextPageToken", Integer.toString(end));
 				respond(ex, 200, out.toString());
 				return;
 			}
@@ -148,6 +197,7 @@ class DriveCloudStoreTest {
 					return;
 				}
 				if ("media".equals(queryParam(rawQuery, "alt"))) {
+					fileMediaDownloadCalls.incrementAndGet();
 					byte[] bytes = contents.get(rest);
 					if (bytes == null) {
 						respond(ex, 404, "{\"error\":{\"message\":\"File not found\"}}");
@@ -159,6 +209,7 @@ class DriveCloudStoreTest {
 					}
 					return;
 				}
+				filesMetaGetCalls.incrementAndGet();
 				JsonObject f = files.get(rest);
 				if (f == null) respond(ex, 404, "{\"error\":{\"message\":\"File not found\"}}");
 				else respond(ex, 200, f.toString());
@@ -682,5 +733,313 @@ class DriveCloudStoreTest {
 					+ t1 + "\",\"lastHeartbeat\":\"" + t1 + "\"}").getBytes(StandardCharsets.UTF_8));
 			assertTrue(store.refreshLock("w1", new net.aii3n.worldgdrivesync.session.Lock("uuid-bob", "Bob", t1, t1.plusSeconds(30))));
 		}
+	}
+
+	@Test
+	void listWorldStatesUsesGlobalBatchQueriesWithLegacyFallbackAndMatchesPerWorldListing(@TempDir Path dir) throws Exception {
+		try (LoopbackDriveV3 drive = new LoopbackDriveV3()) {
+			DriveCloudStore store = store(drive, dir);
+			for (int i = 1; i <= 20; i++) {
+				String worldId = "w-" + i;
+				drive.seed(worldId, "World-" + i, "root", "world", null, false);
+				if (i == 1) {
+					drive.seed("cur-1", "current.zip", worldId, "current", null, false);
+					drive.files.get("cur-1").addProperty("size", "4096");
+					drive.seed("meta-1", "metadata.json", worldId, "meta", null, false);
+					drive.contents.put("meta-1", ("{\"revision\":7,\"savedAt\":\"" + T0 + "\"}").getBytes(StandardCharsets.UTF_8));
+				} else if (i == 2) {
+					drive.seed("cur-2-old", "current.zip", worldId, "current", 2, false);
+					drive.files.get("cur-2-old").addProperty("size", "1000");
+					drive.seed("cur-2-new", "current.zip", worldId, "current", 5, false);
+					drive.files.get("cur-2-new").addProperty("size", "9999");
+				} else if (i != 3) {
+					drive.seed("cur-" + i, "current.zip", worldId, "current", i, false);
+					drive.files.get("cur-" + i).addProperty("size", Integer.toString(1000 + i));
+				}
+				if (i == 4 || i == 5) {
+					String lkId = "lock-" + i;
+					String hostId = "uuid-" + i;
+					drive.seed(lkId, "lock-" + hostId + ".json", worldId, "lock", null, false);
+					drive.files.get(lkId).getAsJsonObject("appProperties").addProperty("h", hostId);
+					drive.contents.put(lkId, ("{\"hostId\":\"" + hostId + "\",\"hostName\":\"Player" + i
+							+ "\",\"startedAt\":\"" + T0 + "\",\"lastHeartbeat\":\"" + T0 + "\"}").getBytes(StandardCharsets.UTF_8));
+				}
+			}
+
+			drive.resetCounters();
+			List<CloudStore.CloudWorldState> batched = store.listWorldStates();
+			store.storageQuota();
+
+			assertEquals(20, batched.size());
+			assertEquals(4, drive.filesListCalls.get());
+			assertEquals(3, drive.fileMediaDownloadCalls.get());
+			assertEquals(1, drive.aboutCalls.get());
+
+			CloudStore.CloudWorldState w1 = batched.stream().filter(s -> s.world().id().equals("w-1")).findFirst().orElseThrow();
+			assertEquals(Optional.of(new WorldMetadata(7, T0)), w1.metadata());
+			assertEquals(4096L, w1.currentSaveBytes());
+
+			CloudStore.CloudWorldState w2 = batched.stream().filter(s -> s.world().id().equals("w-2")).findFirst().orElseThrow();
+			assertEquals(Optional.of(new WorldMetadata(5, T0.plusSeconds(5))), w2.metadata());
+			assertEquals(9999L, w2.currentSaveBytes());
+
+			CloudStore.CloudWorldState w3 = batched.stream().filter(s -> s.world().id().equals("w-3")).findFirst().orElseThrow();
+			assertEquals(Optional.empty(), w3.metadata());
+
+			CloudStore.CloudWorldState w4 = batched.stream().filter(s -> s.world().id().equals("w-4")).findFirst().orElseThrow();
+			assertEquals(List.of(new Lock("uuid-4", "Player4", T0, T0)), w4.locks());
+			CloudStore.CloudWorldState w5 = batched.stream().filter(s -> s.world().id().equals("w-5")).findFirst().orElseThrow();
+			assertEquals(List.of(new Lock("uuid-5", "Player5", T0, T0)), w5.locks());
+
+			for (CloudStore.CloudWorldState state : batched) {
+				String wid = state.world().id();
+				assertEquals(store.readMetadata(wid), state.metadata(), "metadata parity for " + wid);
+				assertEquals(store.currentSaveSize(wid), state.currentSaveBytes(), "size parity for " + wid);
+				List<Lock> expectedLocks = state.metadata().isPresent() ? store.readLocks(wid) : List.of();
+				assertEquals(expectedLocks, state.locks(), "locks parity for " + wid);
+			}
+		}
+	}
+
+	@Test
+	void batchListingModernWorldsTakesFourPlusLHttpCallsRegardlessOfWorldCount(@TempDir Path dir) throws Exception {
+		try (LoopbackDriveV3 drive = new LoopbackDriveV3()) {
+			DriveCloudStore store = store(drive, dir);
+			for (int i = 1; i <= 20; i++) {
+				String worldId = "w-" + i;
+				drive.seed(worldId, "Modern-" + i, "root", "world", null, false);
+				drive.seed("cur-" + i, "current.zip", worldId, "current", 1, false);
+				drive.files.get("cur-" + i).addProperty("size", "2048");
+			}
+			for (int i = 1; i <= 2; i++) {
+				drive.seed("lock-" + i, "lock-u" + i + ".json", "w-" + i, "lock", null, false);
+				drive.files.get("lock-" + i).getAsJsonObject("appProperties").addProperty("h", "u" + i);
+				drive.contents.put("lock-" + i, ("{\"hostId\":\"u" + i + "\",\"hostName\":\"H" + i
+						+ "\",\"startedAt\":\"" + T0 + "\",\"lastHeartbeat\":\"" + T0 + "\"}").getBytes(StandardCharsets.UTF_8));
+			}
+
+			SessionCoordinator coordinator = new SessionCoordinator(store, clockAt(T0), dir.resolve("sharedsaves"),
+					new Player("uuid-viewer", "Viewer"));
+			drive.resetCounters();
+			SharedWorldListing listing = coordinator.sharedWorldListing();
+
+			assertEquals(20, listing.worlds().size());
+			assertEquals(3, drive.filesListCalls.get(), "world + current + lock batch queries");
+			assertEquals(1, drive.aboutCalls.get(), "one storageQuota call");
+			assertEquals(2, drive.fileMediaDownloadCalls.get(), "exactly L lock downloads");
+		}
+	}
+
+	@Test
+	void lockReuseAndDownloadCurrentSaveAndQuitAvoidRedundantDriveSearches(@TempDir Path dir) throws Exception {
+		try (LoopbackDriveV3 drive = new LoopbackDriveV3()) {
+			DriveCloudStore store = store(drive, dir);
+			drive.seed("w1", "Survival", "root", "world", null, false);
+			byte[] zipBytes = validZipBytes();
+			drive.seed("cur-1", "current.zip", "w1", "current", 1, false);
+			drive.files.get("cur-1").addProperty("size", Integer.toString(zipBytes.length));
+			drive.contents.put("cur-1", zipBytes);
+
+			Lock lock = new Lock("uuid-alice", "Alice", T0, T0);
+			store.writeLock("w1", lock);
+
+			drive.resetCounters();
+			List<Lock> readLocks = store.readLocks("w1");
+			assertEquals(1, readLocks.size());
+			assertTrue(store.refreshLock("w1", new Lock(lock.hostId(), lock.hostName(), lock.startedAt(), T0.plusSeconds(60))));
+			assertEquals(1, drive.filesListCalls.get(), "refreshLock must reuse fileId without re-searching");
+			assertEquals(1, drive.fileMediaDownloadCalls.get());
+			assertEquals(1, drive.mediaPatchCalls.get());
+
+			drive.resetCounters();
+			Optional<WorldMetadata> meta = store.readMetadata("w1");
+			assertTrue(meta.isPresent());
+			store.downloadCurrentSave("w1", dir.resolve("dl.zip"), (d, t) -> {});
+			assertEquals(1, drive.filesListCalls.get(), "downloadCurrentSave must reuse fileId without re-searching");
+			assertEquals(0, drive.filesMetaGetCalls.get(), "downloadCurrentSave must reuse known size");
+			assertEquals(1, drive.fileMediaDownloadCalls.get());
+
+			SessionCoordinator bob = new SessionCoordinator(store, clockAt(T0.plusSeconds(600)),
+					dir.resolve("bob"), new Player("uuid-bob", "Bob"));
+			drive.resetCounters();
+			PlayResult takeOver = bob.takeOver("w1", ProgressListener.NONE);
+			assertInstanceOf(PlayResult.Ready.class, takeOver);
+			assertEquals(5, drive.filesListQueries.stream().filter(q -> q.contains("value='lock'")).count(),
+					"takeOver should delete in one search without while-loop empty check");
+
+			drive.resetCounters();
+			bob.quit("w1", ProgressListener.NONE);
+			assertEquals(1, drive.filesListQueries.stream().filter(q -> q.contains("value='incoming'")).count(),
+					"quit should scan leftover incoming once");
+			assertEquals(3, drive.filesListQueries.stream().filter(q -> q.contains("value='current'")).count(),
+					"quit: 1 pre-upload + 1 post-upload fence + 1 moveOldCurrentSavesToBackups");
+			assertEquals(2, drive.filesListQueries.stream().filter(q -> q.contains("value='lock'")).count(),
+					"quit: 1 ensureStillHost + 1 single-pass deleteAllLocks");
+		}
+	}
+
+	@Test
+	void listWorldStatesWithEmptyRootShortCircuitsInOneListCall(@TempDir Path dir) throws Exception {
+		try (LoopbackDriveV3 drive = new LoopbackDriveV3()) {
+			DriveCloudStore store = store(drive, dir);
+			store.listWorlds();
+			drive.resetCounters();
+
+			assertTrue(store.listWorldStates().isEmpty());
+			assertEquals(1, drive.filesListCalls.get());
+			assertEquals(0, drive.fileMediaDownloadCalls.get());
+		}
+	}
+
+	@Test
+	void listWorldStatesIgnoresOrphanFilesAndSkipsLocksWhenMetadataMissing(@TempDir Path dir) throws Exception {
+		try (LoopbackDriveV3 drive = new LoopbackDriveV3()) {
+			DriveCloudStore store = store(drive, dir);
+			drive.seed("w1", "Unshared", "root", "world", null, false);
+			drive.seed("lock-1", "lock-u1.json", "w1", "lock", null, false);
+			drive.files.get("lock-1").getAsJsonObject("appProperties").addProperty("h", "u1");
+			drive.contents.put("lock-1", ("{\"hostId\":\"u1\",\"hostName\":\"H1\",\"startedAt\":\"" + T0
+					+ "\",\"lastHeartbeat\":\"" + T0 + "\"}").getBytes(StandardCharsets.UTF_8));
+			drive.seed("cur-orphan", "current.zip", "deleted-world", "current", 1, false);
+			drive.seed("lock-orphan", "lock-u2.json", "deleted-world", "lock", null, false);
+			drive.files.get("lock-orphan").getAsJsonObject("appProperties").addProperty("h", "u2");
+
+			drive.resetCounters();
+			List<CloudStore.CloudWorldState> states = store.listWorldStates();
+
+			assertEquals(1, states.size());
+			assertEquals(Optional.empty(), states.getFirst().metadata());
+			assertEquals(0L, states.getFirst().currentSaveBytes());
+			assertTrue(states.getFirst().locks().isEmpty());
+			assertEquals(0, drive.fileMediaDownloadCalls.get(), "missing metadata must skip lock download");
+		}
+	}
+
+	@Test
+	void downloadCurrentSaveFallsBackToMetadataSizeWhenCachedEntryMissingSize(@TempDir Path dir) throws Exception {
+		try (LoopbackDriveV3 drive = new LoopbackDriveV3()) {
+			DriveCloudStore store = store(drive, dir);
+			drive.seed("w1", "Survival", "root", "world", null, false);
+			byte[] zipBytes = validZipBytes();
+			drive.seed("cur-1", "current.zip", "w1", "current", 1, false);
+			drive.files.get("cur-1").addProperty("size", Integer.toString(zipBytes.length));
+			drive.omitSizeInList.add("cur-1");
+			drive.contents.put("cur-1", zipBytes);
+
+			store.readMetadata("w1");
+			drive.resetCounters();
+			Path dest = dir.resolve("fallback.zip");
+			store.downloadCurrentSave("w1", dest, (d, t) -> {});
+
+			assertEquals(0, drive.filesListCalls.get());
+			assertEquals(1, drive.filesMetaGetCalls.get(), "missing cached size must query /files/{id}?fields=size");
+			org.junit.jupiter.api.Assertions.assertArrayEquals(zipBytes, java.nio.file.Files.readAllBytes(dest));
+		}
+	}
+
+	@Test
+	void refreshLockEvictsCacheOnNotFoundAndRejectsDifferentSessionTag(@TempDir Path dir) throws Exception {
+		try (LoopbackDriveV3 drive = new LoopbackDriveV3()) {
+			DriveCloudStore store = store(drive, dir);
+			drive.seed("w1", "Survival", "root", "world", null, false);
+
+			Lock lockA = new Lock("uuid-alice", "Alice", T0, T0);
+			store.writeLock("w1", lockA);
+			drive.files.entrySet().removeIf(e -> "lock".equals(
+					e.getValue().getAsJsonObject("appProperties").get("t").getAsString()));
+			assertFalse(store.refreshLock("w1", new Lock(lockA.hostId(), lockA.hostName(), lockA.startedAt(), T0.plusSeconds(30))));
+
+			Lock lockB = new Lock("uuid-alice", "Alice", T0.plusSeconds(120), T0.plusSeconds(120));
+			store.writeLock("w1", lockB);
+			assertFalse(store.refreshLock("w1", new Lock(lockA.hostId(), lockA.hostName(), lockA.startedAt(), T0.plusSeconds(150))),
+					"stale startedAt must not match newer session lock");
+			assertTrue(store.refreshLock("w1", new Lock(lockB.hostId(), lockB.hostName(), lockB.startedAt(), T0.plusSeconds(150))));
+		}
+	}
+
+	@Test
+	void listWorldStatesHandlesMultiPageDriveResponses(@TempDir Path dir) throws Exception {
+		try (LoopbackDriveV3 drive = new LoopbackDriveV3()) {
+			drive.maxPageSize = 2;
+			DriveCloudStore store = store(drive, dir);
+			for (int i = 1; i <= 5; i++) {
+				String wid = "w-" + i;
+				drive.seed(wid, "Paged-" + i, "root", "world", null, false);
+				drive.seed("cur-" + i, "current.zip", wid, "current", i, false);
+				drive.files.get("cur-" + i).addProperty("size", "1024");
+				if (i <= 3) {
+					drive.seed("lock-" + i, "lock-u" + i + ".json", wid, "lock", null, false);
+					drive.files.get("lock-" + i).getAsJsonObject("appProperties").addProperty("h", "u" + i);
+					drive.contents.put("lock-" + i, ("{\"hostId\":\"u" + i + "\",\"hostName\":\"H" + i
+							+ "\",\"startedAt\":\"" + T0 + "\",\"lastHeartbeat\":\"" + T0 + "\"}").getBytes(StandardCharsets.UTF_8));
+				}
+			}
+
+			List<CloudStore.CloudWorldState> states = store.listWorldStates();
+			assertEquals(5, states.size());
+			for (int i = 1; i <= 5; i++) {
+				String wid = "w-" + i;
+				int rev = i;
+				CloudStore.CloudWorldState state = states.stream().filter(s -> s.world().id().equals(wid)).findFirst().orElseThrow();
+				assertEquals(rev, state.metadata().orElseThrow().revision());
+				assertEquals(i <= 3 ? 1 : 0, state.locks().size());
+			}
+		}
+	}
+
+	@Test
+	void heartbeatHeldLocksDetectsLockLostEndToEndViaDriveCloudStore(@TempDir Path dir) throws Exception {
+		try (LoopbackDriveV3 drive = new LoopbackDriveV3()) {
+			DriveCloudStore store = store(drive, dir);
+			drive.seed("w1", "Survival", "root", "world", null, false);
+			byte[] zipBytes = validZipBytes();
+			drive.seed("cur-1", "current.zip", "w1", "current", 1, false);
+			drive.files.get("cur-1").addProperty("size", Integer.toString(zipBytes.length));
+			drive.contents.put("cur-1", zipBytes);
+
+			Instant[] now = {T0};
+			SessionClock clock = new SessionClock() {
+				@Override public Instant instant() { return now[0]; }
+				@Override public void sleep(java.time.Duration duration) {}
+			};
+			SessionCoordinator alice = new SessionCoordinator(store, clock, dir.resolve("alice"),
+					new Player("uuid-alice", "Alice"));
+			assertInstanceOf(PlayResult.Ready.class, alice.play("w1", ProgressListener.NONE));
+
+			drive.resetCounters();
+			now[0] = T0.plusSeconds(30);
+			assertTrue(alice.heartbeatHeldLocks().isEmpty());
+			assertEquals(1, drive.filesListCalls.get(),
+					"heartbeat calls readLocks once and refreshLock reuses cached lock handle without searching again");
+			assertEquals(1, drive.mediaPatchCalls.get());
+
+			drive.files.entrySet().removeIf(e -> "lock".equals(
+					e.getValue().getAsJsonObject("appProperties").get("t").getAsString()));
+			now[0] = T0.plusSeconds(60);
+			assertEquals(List.of("w1"), alice.heartbeatHeldLocks());
+		}
+	}
+
+	private static SessionClock clockAt(Instant instant) {
+		return new SessionClock() {
+			@Override
+			public Instant instant() {
+				return instant;
+			}
+
+			@Override
+			public void sleep(java.time.Duration duration) {
+			}
+		};
+	}
+
+	private static byte[] validZipBytes() throws IOException {
+		java.io.ByteArrayOutputStream baos = new java.io.ByteArrayOutputStream();
+		try (java.util.zip.ZipOutputStream zip = new java.util.zip.ZipOutputStream(baos)) {
+			zip.putNextEntry(new java.util.zip.ZipEntry("level.dat"));
+			zip.write("level-data".getBytes(StandardCharsets.UTF_8));
+			zip.closeEntry();
+		}
+		return baos.toByteArray();
 	}
 }

@@ -31,6 +31,7 @@ import java.time.Instant;
 import java.util.List;
 import java.util.Optional;
 import java.util.function.Consumer;
+import java.util.function.Supplier;
 
 /**
  * Lists every Shared World on the account with its status. Reads Drive each time the screen is
@@ -59,19 +60,21 @@ public class SharedWorldsScreen extends Screen {
 
 	@Override
 	public void added() {
-		// Every time this screen becomes current: on opening, and on coming back from a child screen.
-		refresh();
+		startRefresh();
 	}
 
 	/** Clears the list and reads it again. */
 	public void refresh() {
+		startRefresh();
+		if (minecraft != null && width > 0) rebuildWidgets();
+	}
+
+	private void startRefresh() {
 		if (!GoogleConnection.get().account().isConnected()) {
 			view.clearForDisconnect();
-			if (minecraft != null && width > 0) rebuildWidgets();
 			return;
 		}
 		requestListing(view.beginRefresh(SharedWorlds.get().launchRetry().endedCount()));
-		if (minecraft != null && width > 0) rebuildWidgets();
 	}
 
 	/** Reads the list again, leaving what is on screen until the answer arrives. */
@@ -273,12 +276,16 @@ public class SharedWorldsScreen extends Screen {
 	}
 
 	static Component statusText(WorldStatus status) {
+		return statusText(status, Instant.now());
+	}
+
+	static Component statusText(WorldStatus status, Instant now) {
 		return switch (status) {
 			case WorldStatus.Free free -> Component.translatable("world-gdrive-sync.status.free").withStyle(ChatFormatting.GREEN);
 			case WorldStatus.Hosted hosted -> Component.translatable("world-gdrive-sync.status.hosted",
-					hosted.host(), DurationFormat.format(Duration.between(hosted.since(), Instant.now()))).withStyle(ChatFormatting.GOLD);
+					hosted.host(), DurationFormat.format(Duration.between(hosted.since(), now))).withStyle(ChatFormatting.GOLD);
 			case WorldStatus.Stale stale -> Component.translatable("world-gdrive-sync.status.stale",
-					stale.host(), DurationFormat.format(Duration.between(stale.lastSeen(), Instant.now()))).withStyle(ChatFormatting.RED);
+					stale.host(), DurationFormat.format(Duration.between(stale.lastSeen(), now))).withStyle(ChatFormatting.RED);
 		};
 	}
 
@@ -304,12 +311,34 @@ public class SharedWorldsScreen extends Screen {
 			private final SharedWorld world;
 			private final Consumer<SharedWorld> play;
 			private final long endedCountOfList;
+			private final Component narration;
+			private final Supplier<Component> subtitle;
+			private LaunchRetry.@Nullable RowDisplay lastDisplay;
+			private @Nullable Component cachedUpload;
 
 			Entry(Minecraft minecraft, SharedWorld world, Consumer<SharedWorld> play, long endedCountOfList) {
 				this.minecraft = minecraft;
 				this.world = world;
 				this.play = play;
 				this.endedCountOfList = endedCountOfList;
+				this.narration = Component.translatable("narrator.select", world.name());
+				this.subtitle = createSubtitle(world);
+			}
+
+			private static Supplier<Component> createSubtitle(SharedWorld world) {
+				Instant since = switch (world.status()) {
+					case WorldStatus.Free free -> null;
+					case WorldStatus.Hosted hosted -> hosted.since();
+					case WorldStatus.Stale stale -> stale.lastSeen();
+				};
+				if (since == null) {
+					return TimedComponent.fixed(Component.translatable("world-gdrive-sync.sharedWorlds.revision", world.revision())
+							.append(" · ").append(statusText(world.status())));
+				}
+				TimedComponent timed = new TimedComponent(since,
+						now -> Component.translatable("world-gdrive-sync.sharedWorlds.revision", world.revision())
+								.append(" · ").append(statusText(world.status(), now)));
+				return timed::get;
 			}
 
 			@Override
@@ -320,7 +349,7 @@ public class SharedWorldsScreen extends Screen {
 
 			@Override
 			public Component getNarration() {
-				return Component.translatable("narrator.select", world.name());
+				return narration;
 			}
 
 			@Override
@@ -328,12 +357,18 @@ public class SharedWorldsScreen extends Screen {
 				int x = getContentX() + 3;
 				int y = getContentY() + 1;
 				graphics.text(minecraft.font, world.name(), x, y, CommonColors.WHITE, false);
-				// The list is older than the end of this world's retry: its Revision and status are out of date.
-				// State first: see LaunchRetry.end.
-				LaunchRetry launchRetry = SharedWorlds.get().launchRetry();
-				graphics.text(minecraft.font, Component.translatable("world-gdrive-sync.sharedWorlds.revision", world.revision())
-						.append(" · ").append(statusText(world.status())), x, y + 12, CommonColors.LIGHT_GRAY, false);
-				Component upload = switch (launchRetry.displayFor(world.id(), world.pendingUpload(), endedCountOfList)) {
+				graphics.text(minecraft.font, subtitle.get(), x, y + 12, CommonColors.LIGHT_GRAY, false);
+				LaunchRetry.RowDisplay display = SharedWorlds.get().launchRetry()
+						.displayFor(world.id(), world.pendingUpload(), endedCountOfList);
+				if (!display.equals(lastDisplay)) {
+					lastDisplay = display;
+					cachedUpload = uploadComponent(display);
+				}
+				if (cachedUpload != null) graphics.text(minecraft.font, cachedUpload, x, y + 22, CommonColors.LIGHT_GRAY, false);
+			}
+
+			private static @Nullable Component uploadComponent(LaunchRetry.RowDisplay display) {
+				return switch (display) {
 					case LaunchRetry.RowDisplay.Active active -> retryText(active.state());
 					case LaunchRetry.RowDisplay.OutOfDate outOfDate ->
 							Component.translatable("world-gdrive-sync.sharedWorlds.loading");
@@ -343,7 +378,6 @@ public class SharedWorldsScreen extends Screen {
 							Component.translatable("world-gdrive-sync.sharedWorlds.pendingUpload").withStyle(ChatFormatting.RED);
 					case LaunchRetry.RowDisplay.None none -> null;
 				};
-				if (upload != null) graphics.text(minecraft.font, upload, x, y + 22, CommonColors.LIGHT_GRAY, false);
 			}
 
 			private static Component retryText(LaunchRetry.State state) {

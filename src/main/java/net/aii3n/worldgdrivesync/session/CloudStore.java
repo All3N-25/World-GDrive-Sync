@@ -2,6 +2,7 @@ package net.aii3n.worldgdrivesync.session;
 
 import java.io.IOException;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
 import java.util.function.LongConsumer;
@@ -15,6 +16,24 @@ import java.util.function.LongConsumer;
  * call that writes throws {@link StorageFullException} if the account is too full for it.
  */
 public interface CloudStore {
+	/** Summary of one world folder returned by batch listing. */
+	record CloudWorldState(CloudWorld world, Optional<WorldMetadata> metadata, long currentSaveBytes, List<Lock> locks) {
+	}
+
+	/**
+	 * Reads every Shared World together with its Current Save metadata/size and Locks in batch.
+	 */
+	default List<CloudWorldState> listWorldStates() throws IOException {
+		List<CloudWorldState> states = new ArrayList<>();
+		for (CloudWorld world : listWorlds()) {
+			Optional<WorldMetadata> metadata = readMetadata(world.id());
+			long bytes = metadata.isPresent() ? currentSaveSize(world.id()) : 0L;
+			List<Lock> locks = metadata.isPresent() ? readLocks(world.id()) : List.of();
+			states.add(new CloudWorldState(world, metadata, bytes, locks));
+		}
+		return states;
+	}
+
 	/** How much the account may hold and how much it holds now. */
 	StorageQuota storageQuota() throws IOException;
 
@@ -134,6 +153,15 @@ public interface CloudStore {
 	 * @return whether the Lock still existed and was updated
 	 */
 	boolean refreshLock(String worldId, Lock lock) throws IOException;
+
+	/**
+	 * Deletes every Lock of {@code hostId}, looping if a single {@link #deleteLock} call only
+	 * removes one copy.
+	 */
+	default void deleteAllLocks(String worldId, String hostId) throws IOException {
+		while (deleteLock(worldId, hostId)) {
+		}
+	}
 
 	/**
 	 * Deletes the Lock of {@code hostId}, if there is one. The store may hold it more than once (a

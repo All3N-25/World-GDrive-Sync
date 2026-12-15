@@ -3,7 +3,6 @@ package net.aii3n.worldgdrivesync.client.screen;
 import net.aii3n.worldgdrivesync.client.SharedWorlds;
 import net.aii3n.worldgdrivesync.session.Backup;
 import net.aii3n.worldgdrivesync.session.CopySource;
-import net.aii3n.worldgdrivesync.session.CrashedSession;
 import net.aii3n.worldgdrivesync.session.FailureMessages;
 import net.aii3n.worldgdrivesync.session.SharedWorld;
 import net.aii3n.worldgdrivesync.session.SingleplayerCopyName;
@@ -26,6 +25,7 @@ import org.jspecify.annotations.Nullable;
 
 import java.util.List;
 import java.util.Objects;
+import java.util.function.Supplier;
 
 /**
  * Unified Copy to Singleplayer screen: lists Local Pending Upload (when present), the Current Save,
@@ -214,56 +214,49 @@ public class CopyToSingleplayerScreen extends Screen {
 
 		static final class Entry extends ObjectSelectionList.Entry<Entry> {
 			private final Minecraft minecraft;
-			private final SharedWorld world;
 			final CopySource source;
+			private final Supplier<Component> headline;
+			private final @Nullable Supplier<Component> detail;
 
 			Entry(Minecraft minecraft, SharedWorld world, CopySource source) {
 				this.minecraft = minecraft;
-				this.world = world;
 				this.source = source;
+				switch (source) {
+					case CopySource.LocalPendingUpload local -> {
+						this.headline = TimedComponent.fixed(
+								Component.translatable("world-gdrive-sync.copy.source.pendingUpload", local.revision()));
+						this.detail = TimedComponent.fixed(
+								Component.translatable("world-gdrive-sync.copy.source.pendingUpload.detail")
+										.withStyle(ChatFormatting.GOLD));
+					}
+					case CopySource.CurrentSave current -> {
+						this.headline = TimedComponent.fixed(
+								Component.translatable("world-gdrive-sync.copy.source.currentSave", current.revision()));
+						TimedComponent timedDetail = new TimedComponent(world.savedAt(),
+								now -> Component.literal(BackupsScreen.when(world.savedAt(), now)).withStyle(ChatFormatting.GRAY));
+						this.detail = timedDetail::get;
+					}
+					case CopySource.FromBackup from -> {
+						Backup backup = from.backup();
+						this.headline = BackupsScreen.entryHeadline(backup);
+						Component fixedDetail = BackupsScreen.unmergedLabel(backup);
+						this.detail = fixedDetail == null ? null : TimedComponent.fixed(fixedDetail);
+					}
+				}
 			}
 
 			@Override
 			public Component getNarration() {
-				return Component.translatable("narrator.select", headline());
-			}
-
-			private Component headline() {
-				return switch (source) {
-					case CopySource.LocalPendingUpload local ->
-							Component.translatable("world-gdrive-sync.copy.source.pendingUpload", local.revision());
-					case CopySource.CurrentSave current ->
-							Component.translatable("world-gdrive-sync.copy.source.currentSave", current.revision());
-					case CopySource.FromBackup from -> {
-						Backup backup = from.backup();
-						yield Component.translatable("world-gdrive-sync.backups.entry", backup.revision(), BackupsScreen.when(backup.savedAt()));
-					}
-				};
-			}
-
-			private @Nullable Component detail() {
-				return switch (source) {
-					case CopySource.LocalPendingUpload local ->
-							Component.translatable("world-gdrive-sync.copy.source.pendingUpload.detail").withStyle(ChatFormatting.GOLD);
-					case CopySource.CurrentSave current ->
-							Component.literal(BackupsScreen.when(world.savedAt())).withStyle(ChatFormatting.GRAY);
-					case CopySource.FromBackup from -> {
-						if (from.backup().unmerged().isEmpty()) yield null;
-						CrashedSession session = from.backup().unmerged().get();
-						yield Component.translatable("world-gdrive-sync.backups.unmerged",
-								session.hostName(), BackupsScreen.formatTimestamp(session.startedAt())).withStyle(ChatFormatting.GOLD);
-					}
-				};
+				return Component.translatable("narrator.select", headline.get());
 			}
 
 			@Override
 			public void extractContent(GuiGraphicsExtractor graphics, boolean hovered) {
 				int x = getContentX() + 3;
 				int y = getContentY() + 1;
-				graphics.text(minecraft.font, headline(), x, y, CommonColors.WHITE, false);
-				Component detail = detail();
+				graphics.text(minecraft.font, headline.get(), x, y, CommonColors.WHITE, false);
 				if (detail != null) {
-					graphics.text(minecraft.font, detail, x, y + 12, CommonColors.LIGHT_GRAY, false);
+					graphics.text(minecraft.font, detail.get(), x, y + 12, CommonColors.LIGHT_GRAY, false);
 				}
 			}
 		}
