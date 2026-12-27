@@ -1,8 +1,11 @@
 package net.aii3n.worldgdrivesync.session;
 
 import java.io.IOException;
+import java.io.InterruptedIOException;
 import java.io.UncheckedIOException;
+import java.nio.file.Path;
 import java.time.Duration;
+import java.util.Objects;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executor;
@@ -10,6 +13,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.BooleanSupplier;
+import java.util.function.Consumer;
 
 /**
  * Ties a periodic upload to its world being hosted: once the world closes, the upload is given up so
@@ -74,6 +78,67 @@ public final class WhileHosted {
 			} finally {
 				if (interrupted) Thread.currentThread().interrupt();
 			}
+		};
+	}
+
+	/** Flushes the open world to disk on the game thread before Pass 2 delta sync. */
+	@FunctionalInterface
+	public interface WorldFlusher {
+		void flush() throws IOException;
+	}
+
+	/**
+	 * A two-pass {@link OpenWorldCopier} that avoids freezing the game thread for a full-world copy:
+	 * <ol>
+	 *   <li><b>Pass 1 (caller's thread, 0 game lag):</b> copies the live world folder into staging via
+	 *       {@link WorldZip#preCopyForUpload}, aborting promptly if the world closes or this thread is
+	 *       interrupted.</li>
+	 *   <li><b>Pass 2 (game thread, brief pause):</b> runs {@code flushWorld} and
+	 *       {@link WorldZip#syncDeltaForUpload} through {@link #copier} so only files added, changed,
+	 *       or modified near/after Pass 1 started are copied on the game thread.</li>
+	 * </ol>
+	 */
+	public static OpenWorldCopier twoPassCopier(Path worldFolder, Executor gameThread, BooleanSupplier hosted,
+			Duration timeout, WorldFlusher flushWorld) {
+		return twoPassCopier(worldFolder, gameThread, hosted, timeout, flushWorld, WorldZip.DEFAULT_DELTA_SAFETY_WINDOW,
+				ignored -> {
+				});
+	}
+
+	/** As {@link #twoPassCopier(Path, Executor, BooleanSupplier, Duration, WorldFlusher)}, reporting Pass 2 stats. */
+	public static OpenWorldCopier twoPassCopier(Path worldFolder, Executor gameThread, BooleanSupplier hosted,
+			Duration timeout, WorldFlusher flushWorld, Consumer<WorldZip.DeltaStats> onDelta) {
+		return twoPassCopier(worldFolder, gameThread, hosted, timeout, flushWorld, WorldZip.DEFAULT_DELTA_SAFETY_WINDOW, onDelta);
+	}
+
+	static OpenWorldCopier twoPassCopier(Path worldFolder, Executor gameThread, BooleanSupplier hosted,
+			Duration timeout, WorldFlusher flushWorld, Duration safetyWindow, Consumer<WorldZip.DeltaStats> onDelta) {
+		Objects.requireNonNull(worldFolder, "worldFolder");
+		Objects.requireNonNull(gameThread, "gameThread");
+		Objects.requireNonNull(hosted, "hosted");
+		Objects.requireNonNull(timeout, "timeout");
+		Objects.requireNonNull(flushWorld, "flushWorld");
+		Objects.requireNonNull(safetyWindow, "safetyWindow");
+		Objects.requireNonNull(onDelta, "onDelta");
+		return folder -> {
+			if (!hosted.getAsBoolean()) throw closed();
+			WorldZip.PreCopyBaseline baseline;
+			try {
+				baseline = WorldZip.preCopyForUpload(worldFolder, folder,
+						() -> hosted.getAsBoolean() && !Thread.currentThread().isInterrupted());
+			} catch (InterruptedIOException e) {
+				if (!hosted.getAsBoolean()) throw closed();
+				throw e;
+			}
+			if (!hosted.getAsBoolean()) throw closed();
+			if (Thread.currentThread().isInterrupted()) {
+				throw new InterruptedIOException("Interrupted before saving the world for upload");
+			}
+			copier(gameThread, hosted, timeout, staging -> {
+				flushWorld.flush();
+				WorldZip.DeltaStats stats = WorldZip.syncDeltaForUpload(worldFolder, staging, baseline, safetyWindow);
+				onDelta.accept(stats);
+			}).copyTo(folder);
 		};
 	}
 

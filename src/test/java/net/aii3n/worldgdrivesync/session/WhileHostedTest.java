@@ -7,8 +7,10 @@ import org.junit.jupiter.params.provider.EnumSource;
 
 import java.io.IOException;
 import java.io.InterruptedIOException;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.attribute.FileTime;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
@@ -19,6 +21,8 @@ import java.util.concurrent.Executor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -221,5 +225,81 @@ class WhileHostedTest {
 		gameThread.forEach(Runnable::run);
 
 		assertEquals(List.of(), copied);
+	}
+
+	@Test
+	void twoPassCopierRunsPass1OffGameThreadAndOnlySyncsDeltaOnGameThread(@TempDir Path world, @TempDir Path staging) throws Exception {
+		FileTime oldTime = FileTime.from(Instant.now().minusSeconds(60));
+		Files.createDirectories(world.resolve("region"));
+		Files.writeString(world.resolve("region/r.0.0.mca"), "untouched-region");
+		Files.setLastModifiedTime(world.resolve("region/r.0.0.mca"), oldTime);
+		Files.writeString(world.resolve("level.dat"), "before-flush");
+		Files.setLastModifiedTime(world.resolve("level.dat"), oldTime);
+
+		AtomicReference<String> flushThread = new AtomicReference<>();
+		AtomicReference<WorldZip.DeltaStats> deltaStats = new AtomicReference<>();
+		OpenWorldCopier copier = WhileHosted.twoPassCopier(world, work -> new Thread(work, "game").start(), () -> true,
+				SAVE_TIMEOUT, () -> {
+					flushThread.set(Thread.currentThread().getName());
+					Files.writeString(world.resolve("level.dat"), "after-flush");
+					Files.writeString(world.resolve("region/r.0.1.mca"), "new-region");
+				}, deltaStats::set);
+
+		assertTimeoutPreemptively(AT_ONCE, () -> copier.copyTo(staging));
+
+		assertEquals("game", flushThread.get());
+		assertEquals(new WorldZip.DeltaStats(2, 1, 0), deltaStats.get(),
+				"only flushed/new files should be copied on the game thread; untouched region is skipped");
+		assertEquals("untouched-region", Files.readString(staging.resolve("region/r.0.0.mca")));
+		assertEquals("after-flush", Files.readString(staging.resolve("level.dat")));
+		assertEquals("new-region", Files.readString(staging.resolve("region/r.0.1.mca")));
+	}
+
+	@Test
+	void twoPassCopierAbortsDuringPass1WithoutTouchingGameThread(@TempDir Path world, @TempDir Path staging) throws Exception {
+		Files.createDirectories(world.resolve("region"));
+		Files.write(world.resolve("region/r.0.0.mca"), new byte[512 * 1024]);
+		AtomicInteger checks = new AtomicInteger();
+		AtomicBoolean flushCalled = new AtomicBoolean();
+		OpenWorldCopier copier = WhileHosted.twoPassCopier(world, gameThread::add, () -> checks.incrementAndGet() <= 4,
+				SAVE_TIMEOUT, () -> flushCalled.set(true));
+
+		assertTimeoutPreemptively(AT_ONCE, () -> assertThrows(IOException.class, () -> copier.copyTo(staging)));
+
+		assertEquals(List.of(), gameThread, "Pass 2 should never be submitted when Pass 1 aborts");
+		assertFalse(flushCalled.get());
+	}
+
+	@Test
+	void twoPassCopierUploadsConsistentFlushedWorldThroughSessionCoordinator(@TempDir Path saves, @TempDir Path sharedsaves)
+			throws Exception {
+		InMemoryCloudStore cloud = new InMemoryCloudStore();
+		SessionCoordinator coordinator = new SessionCoordinator(cloud, new TestClock(Instant.parse("2026-11-24T18:00:00Z")),
+				sharedsaves, new Player("uuid-alice", "Alice"));
+		Files.writeString(saves.resolve("level.dat"), "initial-level");
+		Files.createDirectories(saves.resolve("region"));
+		Files.writeString(saves.resolve("region/r.0.0.mca"), "initial-region");
+		SharedWorld shared = coordinator.share(saves, "Survival", ProgressListener.NONE);
+		Path local = ((PlayResult.Ready) coordinator.play(shared.id(), ProgressListener.NONE)).localCopy().folder();
+		FileTime oldTime = FileTime.from(Instant.now().minusSeconds(60));
+		Files.setLastModifiedTime(local.resolve("level.dat"), oldTime);
+		Files.setLastModifiedTime(local.resolve("region/r.0.0.mca"), oldTime);
+
+		AtomicReference<WorldZip.DeltaStats> stats = new AtomicReference<>();
+		OpenWorldCopier copier = WhileHosted.twoPassCopier(local, work -> new Thread(work, "game").start(), () -> true,
+				SAVE_TIMEOUT, () -> Files.writeString(local.resolve("level.dat"), "flushed-progress"), stats::set);
+
+		WorldMetadata uploaded = WhileHosted.upload(() -> true, ProgressListener.NONE,
+				progress -> coordinator.periodicUpload(shared.id(), copier, progress));
+
+		assertEquals(2, uploaded.revision());
+		assertEquals(new WorldZip.DeltaStats(1, 1, 0), stats.get());
+		Path downloadedZip = saves.resolve("downloaded.zip");
+		cloud.downloadCurrentSave(shared.id(), downloadedZip, (done, total) -> {
+		});
+		Path unpacked = saves.resolve("unpacked");
+		WorldZip.unzip(downloadedZip, unpacked, ProgressListener.NONE);
+		assertEquals("flushed-progress", Files.readString(unpacked.resolve("level.dat"), StandardCharsets.UTF_8));
+		assertEquals("initial-region", Files.readString(unpacked.resolve("region/r.0.0.mca"), StandardCharsets.UTF_8));
 	}
 }

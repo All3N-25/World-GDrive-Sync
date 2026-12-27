@@ -10,14 +10,12 @@ import net.aii3n.worldgdrivesync.session.PeriodicUploadSchedule.CompletionAction
 import net.aii3n.worldgdrivesync.session.ProgressListener;
 import net.aii3n.worldgdrivesync.session.WhileHosted;
 import net.aii3n.worldgdrivesync.session.WorldMetadata;
-import net.aii3n.worldgdrivesync.session.WorldZip;
 import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
 import net.minecraft.client.Minecraft;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.level.storage.LevelResource;
 
-import java.io.IOException;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.time.Instant;
@@ -27,11 +25,13 @@ import java.util.function.BooleanSupplier;
 /**
  * Uploads the hosted Shared World now and then while it is being played. Once a minute (wall clock,
  * so a paused game still counts) it asks the coordinator, on the network thread, whether a periodic
- * upload is due; if so the integrated server saves the world and copies it on its own thread (a
- * brief hitch, but a consistent copy), and the copy is zipped and uploaded on the network thread.
- * Nobody is kicked and the Lock stays held. A failed upload is logged and retried a few minutes
- * later; the final upload on save-and-quit happens regardless. Once the world closes, an unfinished
- * periodic upload is given up (see {@link WhileHosted}) so the final upload needn't wait for it.
+ * upload is due; if so it takes a two-pass copy (Pass 1 copies the world off-thread while
+ * gameplay continues; Pass 2 flushes the world on the integrated server thread and delta-syncs only
+ * changed or recently touched files, keeping the server pause brief while producing a consistent
+ * copy), then zips and uploads on the network thread. Nobody is kicked and the Lock stays held. A
+ * failed upload is logged and retried a few minutes later; the final upload on save-and-quit
+ * happens regardless. Once the world closes, an unfinished periodic upload is given up (see
+ * {@link WhileHosted}) so the final upload needn't wait for it.
  */
 final class PeriodicUpload {
 	private static final Duration SAVE_TIMEOUT = Duration.ofMinutes(2);
@@ -54,7 +54,12 @@ final class PeriodicUpload {
 
 		// False from the moment save-and-quit halts the server.
 		BooleanSupplier hosted = () -> server.isRunning() && worldId.equals(HostingSession.hostedWorldId());
-		OpenWorldCopier copier = WhileHosted.copier(server, hosted, SAVE_TIMEOUT, folder -> saveWorldInto(server, folder));
+		Path worldFolder = server.getWorldPath(LevelResource.ROOT);
+		OpenWorldCopier copier = WhileHosted.twoPassCopier(worldFolder, server, hosted, SAVE_TIMEOUT,
+				() -> flushWorld(server),
+				stats -> WorldGDriveSync.LOGGER.debug(
+						"Periodic upload copy of Shared World {} synced on server thread: {} copied, {} skipped, {} deleted",
+						worldId, stats.copiedFiles(), stats.skippedFiles(), stats.deletedFiles()));
 		SharedWorlds.get().run(coordinator -> WhileHosted.upload(hosted, ProgressListener.NONE,
 				progress -> coordinator.periodicUploadDue(worldId) ? coordinator.periodicUpload(worldId, copier, progress) : null)
 		).whenComplete((WorldMetadata uploaded, Throwable error) -> {
@@ -72,12 +77,11 @@ final class PeriodicUpload {
 	}
 
 	/** Server thread. */
-	private static void saveWorldInto(MinecraftServer server, Path folder) throws IOException {
+	private static void flushWorld(MinecraftServer server) {
 		server.saveEverything(true, true, true);
 		for (ServerLevel level : server.getAllLevels()) {
 			// saveEverything flushes PoiManager asynchronously via IOWorker without joining it.
 			((SectionStorageAccessor) level.getPoiManager()).wgds$simpleRegionStorage().synchronize(true).join();
 		}
-		WorldZip.copyForUpload(server.getWorldPath(LevelResource.ROOT), folder);
 	}
 }
