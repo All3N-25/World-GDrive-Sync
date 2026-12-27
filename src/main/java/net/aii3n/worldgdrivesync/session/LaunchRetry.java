@@ -19,11 +19,20 @@ public final class LaunchRetry {
 		}
 
 		/**
-		 * This world's Pending Upload is going up.
+		 * This world's Pending Upload is going up as the Current Save.
 		 *
 		 * @param percent how much of the zip has been sent; 0 while it is still being packed
 		 */
 		record Uploading(int percent) implements State {
+		}
+
+		/**
+		 * Someone uploaded a newer Revision, so this world's Pending Upload is being kept in Backups
+		 * as an Unmerged Backup without touching the Current Save.
+		 *
+		 * @param percent how much of the Unmerged Backup zip has been sent
+		 */
+		record UploadingBackup(int percent) implements State {
 		}
 
 		/**
@@ -107,6 +116,8 @@ public final class LaunchRetry {
 					case UPLOADING -> {
 						if (total > 0) states.put(worldId, new State.Uploading((int) Math.min(100, done * 100 / total)));
 					}
+					case UPLOADING_BACKUP -> states.put(worldId,
+							new State.UploadingBackup(total > 0 ? (int) Math.min(100, done * 100 / total) : 0));
 					case DOWNLOADING, UNZIPPING -> states.put(worldId, new State.Downloading());
 				}
 			});

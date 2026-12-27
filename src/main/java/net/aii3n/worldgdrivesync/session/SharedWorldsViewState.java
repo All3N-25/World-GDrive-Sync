@@ -100,4 +100,9 @@ public final class SharedWorldsViewState {
 		}
 		return world.pendingUpload() ? PlayAction.RETRY_PENDING_UPLOAD : PlayAction.PLAY;
 	}
+
+	/** Whether Discard Pending Upload is available for {@code world}: it has a Pending Upload and no launch retry is active. */
+	public boolean canDiscardPendingUpload(SharedWorld world, LaunchRetry launchRetry) {
+		return world != null && playAction(world, launchRetry) == PlayAction.RETRY_PENDING_UPLOAD;
+	}
 }

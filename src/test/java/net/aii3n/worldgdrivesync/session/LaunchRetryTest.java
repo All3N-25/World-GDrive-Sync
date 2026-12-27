@@ -102,6 +102,65 @@ class LaunchRetryTest {
 	}
 
 	@Test
+	void keepingAnUnmergedBackupReportsUploadingBackupBeforeDownloading(@TempDir Path bobsSharedsaves) throws Exception {
+		String worldId = crashedSession("Survival");
+		SessionCoordinator bob = new SessionCoordinator(cloud, clock, bobsSharedsaves, new Player("uuid-bob", "Bob"));
+		clock.advance(Duration.ofMinutes(10));
+		bob.takeOver(worldId, ProgressListener.NONE);
+		bob.quit(worldId, ProgressListener.NONE);
+		List<Optional<LaunchRetry.State>> uploadStates = new ArrayList<>();
+		cloud.afterEachChunkSent(() -> uploadStates.add(retry.state(worldId)));
+
+		retry.run(coordinator, report);
+
+		assertFalse(uploadStates.isEmpty());
+		assertTrue(uploadStates.stream().allMatch(s -> s.orElseThrow() instanceof LaunchRetry.State.UploadingBackup),
+				"expected UploadingBackup states, got " + uploadStates);
+		assertEquals(Optional.of(new LaunchRetry.State.UploadingBackup(100)), uploadStates.getLast());
+		assertEquals(2, coordinator.listSharedWorlds().getFirst().revision(), "Current Save is untouched");
+	}
+
+	@Test
+	void discardPendingUploadClearsUnsavedProgressReleasesOwnLockAndDownloadsCleanCurrentSaveOnNextPlay() throws Exception {
+		String worldId = crashedSession("Survival");
+		Path localFolder = coordinator.localCopy(worldId).orElseThrow().folder();
+		Files.writeString(localFolder.resolve("level.dat"), "bad-abandoned-progress");
+		Files.writeString(localFolder.resolve("DistantHorizons.sqlite"), "keep-my-lods");
+		assertEquals(List.of(worldId), coordinator.pendingUploads());
+
+		coordinator.discardPendingUpload(worldId);
+
+		assertEquals(List.of(), coordinator.pendingUploads());
+		SharedWorld afterDiscard = coordinator.listSharedWorlds().getFirst();
+		assertFalse(afterDiscard.pendingUpload());
+		assertEquals(WorldStatus.FREE, afterDiscard.status());
+		assertEquals(1, afterDiscard.revision(), "nothing uploaded");
+		assertTrue(coordinator.backups(worldId).isEmpty(), "no Unmerged Backup created");
+
+		PlayResult.Ready ready = (PlayResult.Ready) coordinator.play(worldId, ProgressListener.NONE);
+		assertTrue(ready.unmergedBackup().isEmpty());
+		assertEquals("level data", Files.readString(ready.localCopy().folder().resolve("level.dat")),
+				"next Play must download the clean Current Save instead of reopening discarded local edits");
+		assertEquals("keep-my-lods", Files.readString(ready.localCopy().folder().resolve("DistantHorizons.sqlite")),
+				"Local-only Data is preserved across the re-download");
+	}
+
+	@Test
+	void discardPendingUploadLeavesAnotherHostsLockIntact(@TempDir Path bobsSharedsaves) throws Exception {
+		String worldId = crashedSession("Survival");
+		SessionCoordinator bob = new SessionCoordinator(cloud, clock, bobsSharedsaves, new Player("uuid-bob", "Bob"));
+		clock.advance(Duration.ofMinutes(10));
+		bob.takeOver(worldId, ProgressListener.NONE);
+
+		coordinator.discardPendingUpload(worldId);
+
+		assertEquals(List.of(), coordinator.pendingUploads());
+		assertTrue(coordinator.listSharedWorlds().getFirst().status() instanceof WorldStatus.Hosted hosted
+				&& hosted.host().equals("Bob"));
+		assertTrue(coordinator.backups(worldId).isEmpty(), "discard does not upload an Unmerged Backup");
+	}
+
+	@Test
 	void aFailedRetryIsClearedAndLeavesThePendingUpload() throws Exception {
 		String worldId = crashedSession("Survival");
 		cloud.failUploads();

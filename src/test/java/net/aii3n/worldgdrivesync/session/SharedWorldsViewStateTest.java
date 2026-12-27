@@ -55,4 +55,20 @@ class SharedWorldsViewStateTest {
 		assertEquals(PlayAction.RETRY_PENDING_UPLOAD, state.playAction(ALPHA, retry));
 		assertEquals(PlayAction.PLAY, state.playAction(ZELDA, retry));
 	}
+
+	@Test
+	void canDiscardPendingUploadIsTrueOnlyWhenPendingUploadAndNotBlockedByRetry() {
+		SharedWorldsViewState state = new SharedWorldsViewState();
+		LaunchRetry retry = new LaunchRetry();
+		retry.markQueued();
+
+		assertFalse(state.canDiscardPendingUpload(ALPHA, retry));
+		assertFalse(state.canDiscardPendingUpload(ZELDA, retry));
+		assertFalse(state.canDiscardPendingUpload(null, retry));
+
+		retry.clearQueued();
+		assertTrue(state.canDiscardPendingUpload(ALPHA, retry));
+		assertFalse(state.canDiscardPendingUpload(ZELDA, retry));
+		assertFalse(state.canDiscardPendingUpload(null, retry));
+	}
 }

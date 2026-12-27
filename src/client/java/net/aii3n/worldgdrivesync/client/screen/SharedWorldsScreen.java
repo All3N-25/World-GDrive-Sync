@@ -20,6 +20,7 @@ import net.minecraft.client.input.MouseButtonEvent;
 import net.minecraft.client.gui.components.Tooltip;
 import net.minecraft.client.gui.layouts.HeaderAndFooterLayout;
 import net.minecraft.client.gui.layouts.LinearLayout;
+import net.minecraft.client.gui.screens.ConfirmScreen;
 import net.minecraft.client.gui.screens.Screen;
 import net.minecraft.network.chat.CommonComponents;
 import net.minecraft.network.chat.Component;
@@ -48,6 +49,7 @@ public class SharedWorldsScreen extends Screen {
 	private @Nullable Button gearButton;
 	private @Nullable MultiLineTextWidget warningWidget;
 	private @Nullable Button playButton;
+	private @Nullable Button shareOrDiscardButton;
 	private @Nullable Button backupsButton;
 	private @Nullable Button copyButton;
 	private @Nullable WorldList list;
@@ -124,8 +126,8 @@ public class SharedWorldsScreen extends Screen {
 		LinearLayout topRow = footer.addChild(LinearLayout.horizontal().spacing(8));
 		playButton = topRow.addChild(Button.builder(Component.translatable("world-gdrive-sync.sharedWorlds.play"),
 				b -> playSelected()).width(154).build());
-		Button share = topRow.addChild(Button.builder(Component.translatable("world-gdrive-sync.sharedWorlds.share"),
-				b -> minecraft.gui.setScreen(new ShareWorldScreen(this))).width(154).build());
+		shareOrDiscardButton = topRow.addChild(Button.builder(Component.translatable("world-gdrive-sync.sharedWorlds.share"),
+				b -> shareOrDiscardSelected()).width(154).build());
 		LinearLayout bottomRow = footer.addChild(LinearLayout.horizontal().spacing(4));
 		Button refresh = bottomRow.addChild(Button.builder(Component.translatable("world-gdrive-sync.sharedWorlds.refresh"),
 				b -> refresh()).width(60).build());
@@ -134,9 +136,9 @@ public class SharedWorldsScreen extends Screen {
 		copyButton = bottomRow.addChild(Button.builder(Component.translatable("world-gdrive-sync.sharedWorlds.copy"),
 				b -> openCopy()).width(126).build());
 		bottomRow.addChild(Button.builder(CommonComponents.GUI_DONE, b -> onClose()).width(54).build());
-		share.active = shownConnected;
 		refresh.active = view.canRefresh(shownConnected);
 		updatePlayButton();
+		updateShareOrDiscardButton();
 		updateBackupsButton();
 		updateCopyButton();
 
@@ -207,6 +209,27 @@ public class SharedWorldsScreen extends Screen {
 				? "world-gdrive-sync.sharedWorlds.retry" : "world-gdrive-sync.sharedWorlds.play"));
 	}
 
+	private void updateShareOrDiscardButton() {
+		if (shareOrDiscardButton == null) return;
+		SharedWorld selected = list != null && list.getSelected() != null ? list.getSelected().world : null;
+		boolean canDiscard = view.canDiscardPendingUpload(selected, SharedWorlds.get().launchRetry());
+		shareOrDiscardButton.active = canDiscard || shownConnected;
+		shareOrDiscardButton.setMessage(Component.translatable(canDiscard
+				? "world-gdrive-sync.sharedWorlds.discard" : "world-gdrive-sync.sharedWorlds.share"));
+	}
+
+	private void shareOrDiscardSelected() {
+		SharedWorld selected = list != null && list.getSelected() != null ? list.getSelected().world : null;
+		if (view.canDiscardPendingUpload(selected, SharedWorlds.get().launchRetry())) {
+			minecraft.gui.setScreen(new ConfirmScreen(
+					yes -> minecraft.gui.setScreen(yes ? new DiscardPendingUploadScreen(this, selected) : this),
+					Component.translatable("world-gdrive-sync.discard.confirm.title"),
+					Component.translatable("world-gdrive-sync.discard.confirm", selected.name())));
+			return;
+		}
+		minecraft.gui.setScreen(new ShareWorldScreen(this));
+	}
+
 	private void updateBackupsButton() {
 		if (backupsButton != null) backupsButton.active = list != null && list.getSelected() != null;
 	}
@@ -256,6 +279,7 @@ public class SharedWorldsScreen extends Screen {
 		}
 		if (view.needsReload(shownConnected, SharedWorlds.get().launchRetry().endedCount())) load();
 		updatePlayButton();
+		updateShareOrDiscardButton();
 		updateBackupsButton();
 		updateCopyButton();
 	}
@@ -385,6 +409,8 @@ public class SharedWorldsScreen extends Screen {
 					case LaunchRetry.State.Waiting waiting -> Component.translatable("world-gdrive-sync.sharedWorlds.retryWaiting");
 					case LaunchRetry.State.Uploading uploading ->
 							Component.translatable("world-gdrive-sync.sharedWorlds.retryUploading", uploading.percent());
+					case LaunchRetry.State.UploadingBackup uploadingBackup ->
+							Component.translatable("world-gdrive-sync.sharedWorlds.retryUploadingBackup", uploadingBackup.percent());
 					case LaunchRetry.State.Downloading downloading ->
 							Component.translatable("world-gdrive-sync.sharedWorlds.retryDownloading");
 				}).withStyle(ChatFormatting.YELLOW);

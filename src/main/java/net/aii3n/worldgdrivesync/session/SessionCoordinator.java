@@ -570,8 +570,9 @@ public final class SessionCoordinator {
 			return uploadIfItFits(() -> worldName(worldId), size, () -> {
 				record.withSentUnmergedBackup(Optional.of(new LocalCopyRecord.SentUnmergedBackup(label, contents)))
 						.write(folder);
+				progress.onProgress(ProgressListener.Step.UPLOADING_BACKUP, 0, size);
 				Backup backup = cloud.uploadBackup(worldId, zip, label,
-						sent -> progress.onProgress(ProgressListener.Step.UPLOADING, sent, size));
+						sent -> progress.onProgress(ProgressListener.Step.UPLOADING_BACKUP, sent, size));
 				new LocalCopyRecord(record.revision()).write(folder);
 				long prunedBytes = pruneBackups(worldId);
 				return new UploadOutcome<>(backup, prunedBytes);
@@ -721,6 +722,20 @@ public final class SessionCoordinator {
 			}
 			throw failure;
 		}
+	}
+
+	/**
+	 * Discards this computer's Pending Upload (or crashed session) without uploading it: resets the
+	 * Local Copy's record to Revision 0 with no unsaved progress so the next {@link #play} downloads
+	 * the Current Save cleanly (carrying over Local-only Data), and releases this player's Lock if
+	 * they still hold one (never touching another Host's Lock). Idempotent if no Pending Upload exists.
+	 */
+	public void discardPendingUpload(String worldId) throws IOException {
+		Path folder = folders.of(worldId);
+		Optional<LocalCopyRecord> record = LocalCopyRecord.read(folder);
+		if (record.isEmpty() || !record.get().hasUnsavedProgress()) return;
+		new LocalCopyRecord(0).write(folder);
+		locks.releaseOrQueue(worldId);
 	}
 
 	private boolean mayStillHoldCloudLock(String worldId) {

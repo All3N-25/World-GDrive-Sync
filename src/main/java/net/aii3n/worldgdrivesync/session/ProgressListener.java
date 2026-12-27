@@ -11,6 +11,8 @@ public interface ProgressListener {
 		ZIPPING,
 		/** Sending the zip to the cloud store. {@code done}/{@code total} count bytes. */
 		UPLOADING,
+		/** Sending an Unmerged Backup to Backups without touching the Current Save. {@code done}/{@code total} count bytes. */
+		UPLOADING_BACKUP,
 		/** Fetching the Current Save or a Backup from the cloud store. {@code done}/{@code total} count bytes. */
 		DOWNLOADING,
 		/** Unpacking the downloaded zip into the Local Copy or staging folder. {@code done}/{@code total} count files. */
